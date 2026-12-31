@@ -403,7 +403,11 @@ extension L10n {
         "remote.newPane.help": "新增一個並列遠端連線分欄",
         "remote.closePane": "關閉此連線分欄",
         "remote.switchServer": "切換或連線書籤",
+        "sidebar.connectInCurrentPane": "在目前分欄連線",
         "sidebar.openInNewPane": "在右側新分欄連線",
+        "remote.openFolderInNewPane": "在新分欄開啟此資料夾",
+        "remote.openInNewWindow": "在新視窗中開啟目前連線",
+        "remote.sharedConnectionToast": "伺服器限制並行連線數，已共享複用目前連線",
         "search.remoteInlineTitle": "遠端全域搜尋",
         "search.localInlineTitle": "本機全域搜尋",
         "search.closePane": "關閉全域搜尋欄",
@@ -490,6 +494,8 @@ extension L10n {
         "settings.section.localIndex": "本機檔案索引與快取",
         "settings.autoBuildLocalIndex": "自動在背景建立並快取本機全磁碟檔案索引",
         "settings.autoBuildLocalIndex.hint": "開啟後使用低優先權平行 getattrlistbulk 掃描並寫入零拷貝 mmap 二進位快取（local_index_v4.bin），結合 FSEvents 即時增量同步，不影響前景介面與磁碟回應。",
+        "settings.autoIndexOnConnect.hoverHelp": "預設關閉。開啟後，連線伺服器時會在背景讀取遠端目錄結構與檔案清單權限，可能佔用額外連線槽位與執行記憶體（目錄越多佔用越高）。遇到並發受限伺服器時會自動讓路給前景操作。",
+        "settings.autoBuildLocalIndex.hoverHelp": "預設關閉。開啟後，需要讀取本機磁碟／家目錄及桌面、文件、下載等對應資料夾權限（macOS 可能跳出權限提示），並會在背景掃描與快取索引時佔用一定的執行記憶體（RAM）與少量磁碟空間。",
         "settings.localIndex.statusReady": "已快取 %d 項 · %@ · 更新於 %@",
         "settings.localIndex.statusBuilding": "正在背景建立索引 · 已掃描 %d 項 (%d%%)",
         "settings.localIndex.statusEmpty": "尚未建立本機檔案索引快取",
@@ -530,6 +536,13 @@ extension L10n {
         "sub.errConnectLimited": "連線受限（伺服器限制並發連線數），將於空閒時或單連線模式重試",
         "sub.rowScanningLive": "正在遞迴檢查子目錄（已掃 %d 個目錄）· 目前：%@",
         "sub.rowQueuedWaiting": "排隊等待中（待前一個訂閱資料夾全部檢查完畢後開始）",
-        "sub.bannerViewList": "查看訂閱列表"
+        "sub.bannerViewList": "查看訂閱列表",
+        "search.globalBadge": "全",
+        "drawer.collapse": "收合傳輸面板",
+        "common.copy": "複製",
+        "vm.retryRequiresOriginalServer": "請先重新連線到該工作原本所屬的伺服器再重試",
+        "preview.unsavedTitle": "有未儲存的修改",
+        "preview.unsavedMessage": "關閉後將遺失目前未儲存的變更，是否確定放棄？",
+        "preview.discard": "放棄變更"
     ]
 }

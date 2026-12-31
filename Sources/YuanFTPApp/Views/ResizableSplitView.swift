@@ -15,6 +15,7 @@ struct ResizableSplitView<Leading: View, Trailing: View>: View {
     let initialRatio: CGFloat
     let minLeading: CGFloat
     let minTrailing: CGFloat
+    let fixedTrailingSize: CGFloat?
     @ViewBuilder let leading: () -> Leading
     @ViewBuilder let trailing: () -> Trailing
 
@@ -23,6 +24,7 @@ struct ResizableSplitView<Leading: View, Trailing: View>: View {
         initialRatio: CGFloat = 0.5,
         minLeading: CGFloat = 120,
         minTrailing: CGFloat = 120,
+        fixedTrailingSize: CGFloat? = nil,
         @ViewBuilder leading: @escaping () -> Leading,
         @ViewBuilder trailing: @escaping () -> Trailing
     ) {
@@ -30,6 +32,7 @@ struct ResizableSplitView<Leading: View, Trailing: View>: View {
         self.initialRatio = initialRatio
         self.minLeading = minLeading
         self.minTrailing = minTrailing
+        self.fixedTrailingSize = fixedTrailingSize
         self.leading = leading
         self.trailing = trailing
     }
@@ -40,6 +43,7 @@ struct ResizableSplitView<Leading: View, Trailing: View>: View {
             initialRatio: initialRatio,
             minLeading: minLeading,
             minTrailing: minTrailing,
+            fixedTrailingSize: fixedTrailingSize,
             leading: leading(),
             trailing: trailing()
         )
@@ -132,6 +136,7 @@ final class PlainSplitContainerNSView: NSView {
     var initialRatio: CGFloat = 0.5
     var minLeading: CGFloat = 120
     var minTrailing: CGFloat = 120
+    var fixedTrailingSize: CGFloat? = nil
     var storedRatio: CGFloat = 0.5
     var hasUserDragged = false
     let dividerThickness: CGFloat = 1.0
@@ -184,24 +189,36 @@ final class PlainSplitContainerNSView: NSView {
         let nextTrailingFrame: NSRect
         if axis == .horizontal {
             let available = max(0, w - dividerThickness)
-            let l = floor(ResizableSplitView<EmptyView, EmptyView>.computeLeadingSize(
-                available: available,
-                ratio: storedRatio,
-                minLeading: minLeading,
-                minTrailing: minTrailing
-            ))
+            let l: CGFloat
+            if let fixedTrailingSize {
+                let t = min(available, max(0, fixedTrailingSize))
+                l = floor(max(0, available - t))
+            } else {
+                l = floor(ResizableSplitView<EmptyView, EmptyView>.computeLeadingSize(
+                    available: available,
+                    ratio: storedRatio,
+                    minLeading: minLeading,
+                    minTrailing: minTrailing
+                ))
+            }
             let t = max(0, available - l)
             nextLeadingFrame = NSRect(x: 0, y: 0, width: l, height: h)
             nextDividerFrame = NSRect(x: l, y: 0, width: dividerThickness, height: h)
             nextTrailingFrame = NSRect(x: l + dividerThickness, y: 0, width: t, height: h)
         } else {
             let available = max(0, h - dividerThickness)
-            let l = floor(ResizableSplitView<EmptyView, EmptyView>.computeLeadingSize(
-                available: available,
-                ratio: storedRatio,
-                minLeading: minLeading,
-                minTrailing: minTrailing
-            ))
+            let l: CGFloat
+            if let fixedTrailingSize {
+                let t = min(available, max(0, fixedTrailingSize))
+                l = floor(max(0, available - t))
+            } else {
+                l = floor(ResizableSplitView<EmptyView, EmptyView>.computeLeadingSize(
+                    available: available,
+                    ratio: storedRatio,
+                    minLeading: minLeading,
+                    minTrailing: minTrailing
+                ))
+            }
             let t = max(0, available - l)
             nextLeadingFrame = NSRect(x: 0, y: 0, width: w, height: l)
             nextDividerFrame = NSRect(x: 0, y: l, width: w, height: dividerThickness)
@@ -230,6 +247,7 @@ final class PlainSplitContainerNSView: NSView {
     }
 
     private func dividerGrabRect(padding: CGFloat = 4.5) -> NSRect? {
+        guard fixedTrailingSize == nil else { return nil }
         guard bounds.width > 1, bounds.height > 1 else { return nil }
         let df = dividerLineView.frame
         if axis == .horizontal {
@@ -307,6 +325,7 @@ private struct PlainSplitViewRepresentable<Leading: View, Trailing: View>: NSVie
     let initialRatio: CGFloat
     let minLeading: CGFloat
     let minTrailing: CGFloat
+    let fixedTrailingSize: CGFloat?
     let leading: Leading
     let trailing: Trailing
 
@@ -321,6 +340,7 @@ private struct PlainSplitViewRepresentable<Leading: View, Trailing: View>: NSVie
         container.storedRatio = initialRatio
         container.minLeading = minLeading
         container.minTrailing = minTrailing
+        container.fixedTrailingSize = fixedTrailingSize
 
         let leadingHost = NSHostingView(rootView: leading)
         leadingHost.sizingOptions = []
@@ -346,6 +366,7 @@ private struct PlainSplitViewRepresentable<Leading: View, Trailing: View>: NSVie
         nsView.axis = axis
         nsView.minLeading = minLeading
         nsView.minTrailing = minTrailing
+        nsView.fixedTrailingSize = fixedTrailingSize
         nsView.initialRatio = initialRatio
 
         if oldAxis != axis {

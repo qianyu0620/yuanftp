@@ -10,7 +10,7 @@
 
 <p>
   <a href="https://github.com/qianyu0620/yuanftp/releases">
-    <img src="https://img.shields.io/badge/version-1.2.9-0071e3?style=flat-square" alt="Version 1.2.9" />
+    <img src="https://img.shields.io/badge/version-1.2.10-0071e3?style=flat-square" alt="Version 1.2.10" />
   </a>
   <img src="https://img.shields.io/badge/macOS-14.0%2B%20%7C%20Apple%20Silicon-111111?style=flat-square&logo=apple&logoColor=white" alt="macOS 14.0+ Apple Silicon" />
   <img src="https://img.shields.io/badge/Swift-5.10%2B-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift 5.10+" />
@@ -197,7 +197,7 @@ YuanFTP/
 │   └── YuanFTPApp/
 │       ├── ViewModels/                # 多窗格工作区状态机与远端会话调度
 │       └── Views/                     # 双栏界面、拖放载荷、订阅推送、全局搜索、设置与图文手册
-├── Tests/YuanFTPTests/                # 72 项单元测试与回环协议集成测试（FTP / S3 / TFTP）
+├── Tests/YuanFTPTests/                # 128 项单元测试、并发模拟与回环协议集成测试（FTP / S3 / TFTP）
 ├── scripts/                           # 应用图标生成、app bundle 打包与 DMG 构建脚本
 ├── docs/images/                       # 图标与 README 界面预览图
 ├── LICENSE                            # MITNC-1.0（禁止二开与商用附加限制版）
@@ -253,7 +253,7 @@ YuanFTP 坚持「**纯本地、零上报、零追踪**」原则，所有数据�
 | 站点书签 | 名称、协议、地址、端口、用户名、编码（不含明文密码） | `~/Library/Application Support/YuanFTP/profiles.json` |
 | 加密凭据 | 密码 / S3 Secret（`AES-256-GCM` 加密，`0600` 权限） | `~/Library/Application Support/YuanFTP/credentials.enc` + `.vault.key` |
 | 快照与订阅 | 目录元数据（文件名、大小、时间戳、字节指纹）与订阅列表 | `snapshots.json`、`subscriptions.json` |
-| 搜索与大小缓存 | 本地 `YFL4` 零拷贝 `mmap` 索引、远端断点索引、文件夹大小缓存 | `search_index/`、`local_folder_sizes.json` |
+| 搜索与大小缓存 | 本地 `YFL4` 零拷贝 `mmap` 索引、远端 `YRI2` 紧凑二进制断点索引、文件夹大小缓存 | `search_index/`、`local_folder_sizes.json` |
 | 传输与日志历史 | 任务记录与脱敏日志（`PASS ******`），可随时手动清空 | `transfers_history.json`、`logs_history.json` |
 
 ---
@@ -261,10 +261,11 @@ YuanFTP 坚持「**纯本地、零上报、零追踪**」原则，所有数据�
 ## 📋 版本记录
 
 <details>
-<summary><strong>点击展开历史版本更新日志（v1.2.9 → v1.0.x）</strong></summary>
+<summary><strong>点击展开历史版本更新日志（v1.2.10 → v1.0.x）</strong></summary>
 
 | 版本 | 核心更新内容 |
 | --- | --- |
+| **v1.2.10** | 彻底升级**同服多连接池、零 CoW 二进制索引引擎 `YRI2`、前台优先调度与默认关闭自动索引**：① `WorkspaceRegistry` 升级为多连接池 + 主机串行建连闸门 + 握手/回收全链路追踪 + 同服唯一索引/订阅/自动扫描拥有者，精确识别 `421` / 并发会话上限错误（如 2 会话/IP 限流），`MultiEndpointDownloader` 改为顺序建连并支持单独立通道优雅退化，修复传输期间误抢占 `transferWorkerClient` / `finderExportWorkerClient` 与重连先断后连；② 远端索引迁移至紧凑二进制 **`YRI2` + `.meta.json`**（`174 MB` 旧 JSON 自动瘦身为 `33 MB`，完成态清空已访列表使 `.meta.json` 瘦身至 `< 1 KB`），并改为引用类型 `ServerIndexState` + **$O(\text{depth})$ 增量目录大小汇总** + `visibleFolderSizes` 可见目录查询（彻底消除 CoW 整表复制与 `flushAsync` 死循环）；③ 修复悬停提示 `_CGSFindWindow` IPC 卡顿、支持多行 `?` 提示；④ **新装默认关闭**远程/本地自动索引（启动不挂全盘 `FSEvents`、不预 `mmap` 大缓存，支持 `pread` 轻量读头与陈旧 `.tmp.*` 清理），并在设置与全局搜索处新增 8 语言 `?` 权限与运行内存说明（`128/128` 测试通过，0 Swift 警告）。 |
 | **v1.2.9** | 大幅优化**单连接（1-slot）服务器在后台索引时的前台开文件夹速度**：新增 `listDirectoryForSharedIndex` 共享通道优雅取消（`450ms` 缓冲窗口 + `50ms` poll 切片），常规目录列表平滑收尾并直接复用已认证热连接，彻底消除取消索引即断线重连与 `421` 限连风暴；卡死目录（`> 450ms`）仍迅速中断且重连不再无效 `CWD` 回索引旧路径；移除 `@MainActor` 上的同步索引写盘、`stats()` 与 `folderSizes()` 阻塞，改为后台异步与内存直读；共享单通道增加 `35ms` 呼吸间隙、记住 1-slot 主机跳过重复探测，并在退出时通过 `flushAllPendingSaves()` 后台落盘（`89/89` 测试通过，0 Swift 警告）。 |
 | **v1.2.8** | 全面重构订阅文件夹更新检查引擎为 **`SubscriptionScanner`**：修复同会话二次检查吞掉更新的 `DirectorySnapshot??` 基线漏洞、后台索引/静默轮询覆盖订阅未读快照、ASCII 子目录重置已确认编码（如 GBK）会话、以及目录尾随空格被裁切与 MLSD 软链目录漏扫问题；引入**严格单连接逐个检查（FTP/FTPS 优先单连接顺序扫 + 同 IP 多账号串行 + 会话级 1-slot 主机记忆）+ 先 `disconnect` 再重连 + Stage 2 单连接串行补扫**，任意子目录失败或超限均标为「未完整检查」且准确区分 `421` 连接受限与 `550` 目录缺失；默认深度 `64 层 / 10,000 目录`；在线/离线主界面与铃铛弹窗**常驻显示「暂无更新」绿色核对横幅、逐个检查实时进度行、排队状态及子目录「进入查看」直达按钮**（`87/87` 测试通过，0 Swift 警告）。 |
 | **v1.2.7** | 统一并拆分**「本文件夹搜索」**（`🔍`）与**「全局搜索」**（原生 `🔍` 紧贴 `全` 字图标，与 `+`/`⋯` 线宽视觉完全一致）及智能顶栏搜索菜单；顶部工具栏新增**「已订阅文件夹」铃铛按钮**（支持跨站点管理与一键连接跳转、未读更新橙色角标）；修复订阅父文件夹无法在父级感知深层子目录更新的问题（强制递归补建子目录基线、`depth ≥ 6 / 512` 目录上限、后台扫描不覆盖订阅未读与角标）；新增**「打开软件时自动刷新全部已订阅文件夹的更新数据」**设置开关（仅启动时拉取一次，无定时轮询，`78/78` 测试通过）。 |

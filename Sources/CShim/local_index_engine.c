@@ -203,6 +203,7 @@ static int yfl4_is_excluded(const char *path, size_t len, const char *const *exc
     for (size_t i = 0; i < count; i++) {
         if (!excluded[i]) continue;
         size_t el = yfl4_strip_trailing_slash(excluded[i], strlen(excluded[i]));
+        if (el == 0) continue;
         if (len == el && memcmp(path, excluded[i], el) == 0) return 1;
         if (len > el && path[el] == '/' && memcmp(path, excluded[i], el) == 0) return 1;
     }
@@ -227,15 +228,12 @@ static int yfl4_should_skip_dir_name(const char *name, size_t name_len) {
 static int yfl4_should_skip_user_library_subpath(const char *full_path, size_t full_len, const char *name, size_t name_len) {
     if (full_len < 16) return 0;
     if (memcmp(full_path, "/Users/", 7) != 0) return 0;
-    /* Find "/Library/" segment */
-    const char *lib = NULL;
-    for (size_t i = 7; i + 9 <= full_len; i++) {
-        if (memcmp(full_path + i, "/Library/", 9) == 0) {
-            lib = full_path + i + 9;
-            break;
-        }
-    }
-    if (!lib) return 0;
+    /* Match only /Users/<single-segment-username>/Library/ (never nested project Library folders). */
+    size_t u_end = 7;
+    while (u_end < full_len && full_path[u_end] != '/') u_end++;
+    if (u_end <= 7 || u_end + 9 > full_len) return 0;
+    if (memcmp(full_path + u_end, "/Library/", 9) != 0) return 0;
+    const char *lib = full_path + u_end + 9;
     size_t rel_len = (size_t)((full_path + full_len) - lib);
     /* Preserve iCloud / CloudStorage */
     if (rel_len >= 16 && memcmp(lib, "Mobile Documents", 16) == 0 && (rel_len == 16 || lib[16] == '/')) return 0;
@@ -692,6 +690,9 @@ static void *yfl4_worker_main(void *arg) {
             pthread_cond_wait(&s->qcond, &s->qlock);
         }
         if (s->qlen == 0 || atomic_load_explicit(&s->stop_flag, memory_order_relaxed)) {
+            if (atomic_load_explicit(&s->stop_flag, memory_order_relaxed)) {
+                pthread_cond_broadcast(&s->qcond);
+            }
             pthread_mutex_unlock(&s->qlock);
             break;
         }
@@ -707,6 +708,8 @@ static void *yfl4_worker_main(void *arg) {
         if (w->local_err != 0 && s->error_code == 0) {
             s->error_code = w->local_err;
             atomic_store_explicit(&s->stop_flag, 1, memory_order_relaxed);
+            pthread_cond_broadcast(&s->qcond);
+        } else if (atomic_load_explicit(&s->stop_flag, memory_order_relaxed)) {
             pthread_cond_broadcast(&s->qcond);
         } else if (s->qlen == 0 && s->active_workers == 0) {
             s->done = 1;
@@ -914,17 +917,35 @@ int yuan_yfl4_crawl_root(
     }
 
     pthread_mutex_lock(&shared.qlock);
-    yfl4_queue_push_locked(&shared, root_item);
+    int push_rc = yfl4_queue_push_locked(&shared, root_item);
     pthread_mutex_unlock(&shared.qlock);
+
+    if (push_rc != 0) {
+        free(root_item.path);
+        free(shared.queue);
+        pthread_mutex_destroy(&shared.qlock);
+        pthread_cond_destroy(&shared.qcond);
+        for (int i = 0; i < worker_count; i++) {
+            free(workers[i].bulk_buf);
+            yfl4_arena_free(&workers[i].arena);
+        }
+        free(workers);
+        free(threads);
+        return -ENOMEM;
+    }
 
     int spawned = 0;
     for (int i = 0; i < worker_count; i++) {
-        if (pthread_create(&threads[i], NULL, yfl4_worker_main, &workers[i]) == 0) {
+        if (pthread_create(&threads[spawned], NULL, yfl4_worker_main, &workers[i]) == 0) {
             spawned++;
         }
     }
-    for (int i = 0; i < spawned; i++) {
-        pthread_join(threads[i], NULL);
+    if (spawned == 0) {
+        yfl4_worker_main(&workers[0]);
+    } else {
+        for (int i = 0; i < spawned; i++) {
+            pthread_join(threads[i], NULL);
+        }
     }
 
     int cancelled = atomic_load_explicit(&shared.stop_flag, memory_order_relaxed) ||
@@ -963,6 +984,7 @@ void yuan_yfl4_free_buffer(YFL4RawBuffer *buf) {
 
 int yuan_yfl4_validate_blob(const uint8_t *data, size_t size, YFL4Header *out_header) {
     if (!data || size < sizeof(YFL4Header)) return -1;
+    if ((((uintptr_t)data) & 7u) != 0) return -1;
     YFL4Header hdr;
     memcpy(&hdr, data, sizeof(hdr));
     if (hdr.magic != YFL4_MAGIC || hdr.version != YFL4_VERSION) return -1;
@@ -972,17 +994,25 @@ int yuan_yfl4_validate_blob(const uint8_t *data, size_t size, YFL4Header *out_he
     uint64_t dir_off_end = 0;
     uint64_t dir_off_bytes = ((uint64_t)hdr.dirCount + 1ull) * sizeof(uint64_t);
     if (hdr.dirOffsetsOff < sizeof(YFL4Header) || hdr.dirOffsetsOff > size || dir_off_bytes > size - hdr.dirOffsetsOff) return -1;
+    if ((hdr.dirOffsetsOff & 7u) != 0) return -1;
     dir_off_end = hdr.dirOffsetsOff + dir_off_bytes;
 
     if (hdr.dirArenaOff < dir_off_end || hdr.dirArenaOff > size || hdr.dirArenaLen > size - hdr.dirArenaOff) return -1;
     uint64_t entries_bytes = (uint64_t)hdr.entryCount * sizeof(YFL4Entry);
     if (hdr.entriesOff < hdr.dirArenaOff + hdr.dirArenaLen || hdr.entriesOff > size || entries_bytes > size - hdr.entriesOff) return -1;
+    if ((hdr.entriesOff & 3u) != 0) return -1;
     if (hdr.nameArenaOff < hdr.entriesOff + entries_bytes || hdr.nameArenaOff > size || hdr.nameArenaLen > size - hdr.nameArenaOff) return -1;
 
     const uint64_t *dir_offs = (const uint64_t *)(data + hdr.dirOffsetsOff);
     for (uint32_t i = 0; i <= hdr.dirCount; i++) {
         if (dir_offs[i] > hdr.dirArenaLen) return -1;
         if (i > 0 && dir_offs[i] < dir_offs[i - 1]) return -1;
+    }
+
+    const YFL4Entry *ents = (const YFL4Entry *)(data + hdr.entriesOff);
+    for (uint32_t i = 0; i < hdr.entryCount; i++) {
+        if (ents[i].parentIdx >= hdr.dirCount) return -1;
+        if ((uint64_t)ents[i].nameOff + (uint64_t)ents[i].nameLen > hdr.nameArenaLen) return -1;
     }
 
     if (out_header) *out_header = hdr;
@@ -1222,6 +1252,7 @@ int yuan_yfl4_merge_blobs(
         if (rc == 0) {
             for (uint32_t e = 0; e < hdr.entryCount; e++) {
                 YFL4Entry se = src_ents[e];
+                if (se.nameLen == 0) continue;
                 if (se.parentIdx >= hdr.dirCount) continue;
                 if ((uint64_t)se.nameOff + (uint64_t)se.nameLen > hdr.nameArenaLen) continue;
                 uint32_t new_parent = dir_remap[se.parentIdx];
@@ -1369,6 +1400,61 @@ static void yfl4_topk_insert(YFL4SearchHit *hits, size_t *count, size_t max_hits
     }
 }
 
+static int yfl4_joined_path_contains_ci(
+    const uint8_t *dp, size_t dl,
+    const uint8_t *np, size_t nl,
+    const uint8_t *needle, size_t nlen
+) {
+    int need_slash = !(dl == 1 && dp[0] == '/');
+    size_t total = dl + (need_slash ? 1u : 0u) + nl;
+    if (nlen > total) return 0;
+    uint8_t stack_buf[4096];
+    uint8_t *buf = stack_buf;
+    if (total > sizeof(stack_buf)) {
+        buf = (uint8_t *)malloc(total);
+        if (!buf) return 0;
+    }
+    memcpy(buf, dp, dl);
+    size_t pos = dl;
+    if (need_slash) buf[pos++] = '/';
+    memcpy(buf + pos, np, nl);
+    int found = yfl4_contains_ci(buf, total, needle, nlen);
+    if (buf != stack_buf) free(buf);
+    return found;
+}
+
+static int yfl4_extra_tokens_match(
+    const char *const *tokens,
+    const size_t *token_lens,
+    size_t token_count,
+    const uint8_t *dp, size_t dl,
+    const uint8_t *np, size_t nl
+) {
+    for (size_t t = 8; t < token_count; t++) {
+        size_t tl = token_lens[t];
+        if (tl == 0) continue;
+        uint8_t stack_tok[256];
+        uint8_t *tb = stack_tok;
+        if (tl > sizeof(stack_tok)) {
+            tb = (uint8_t *)malloc(tl);
+            if (!tb) return 0;
+        }
+        int has_slash = 0;
+        for (size_t k = 0; k < tl; k++) {
+            uint8_t ch = g_ascii_lower[(uint8_t)tokens[t][k]];
+            tb[k] = ch;
+            if (ch == '/') has_slash = 1;
+        }
+        int ok = yfl4_contains_ci(np, nl, tb, tl)
+            || yfl4_contains_ci(dp, dl, tb, tl)
+            || (has_slash && yfl4_joined_path_contains_ci(dp, dl, np, nl, tb, tl))
+            || (tl >= 2 && yfl4_subseq_ci(np, nl, tb, tl));
+        if (tb != stack_tok) free(tb);
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
 size_t yuan_yfl4_search(
     const uint8_t *blob,
     size_t blob_size,
@@ -1396,16 +1482,22 @@ size_t yuan_yfl4_search(
     size_t nt = token_count > 8 ? 8 : token_count;
     uint8_t *tok_bufs[8];
     size_t   tok_lens[8];
+    uint8_t  tok_has_slash[8];
     int      any_ascii_alpha = 0;
     for (size_t t = 0; t < nt; t++) {
         size_t tl = token_lens[t];
         tok_lens[t] = tl;
+        tok_has_slash[t] = 0;
         tok_bufs[t] = (uint8_t *)malloc(tl ? tl : 1);
         if (!tok_bufs[t]) {
             for (size_t k = 0; k < t; k++) free(tok_bufs[k]);
             return 0;
         }
-        for (size_t i = 0; i < tl; i++) tok_bufs[t][i] = g_ascii_lower[(uint8_t)tokens[t][i]];
+        for (size_t i = 0; i < tl; i++) {
+            uint8_t ch = g_ascii_lower[(uint8_t)tokens[t][i]];
+            tok_bufs[t][i] = ch;
+            if (ch == '/') tok_has_slash[t] = 1;
+        }
         if (token_is_ascii_alpha && token_is_ascii_alpha[t]) any_ascii_alpha = 1;
     }
 
@@ -1431,6 +1523,19 @@ size_t yuan_yfl4_search(
     }
 
     const uint16_t all_tok_mask = (uint16_t)((1u << nt) - 1u);
+    uint16_t ascii_alpha_mask = 0;
+    for (size_t t = 0; t < nt; t++) {
+        if (token_is_ascii_alpha && token_is_ascii_alpha[t]) {
+            ascii_alpha_mask |= (uint16_t)(1u << t);
+        }
+    }
+    int extra_tokens_all_alpha = 1;
+    for (size_t t = 8; t < token_count; t++) {
+        if (!token_is_ascii_alpha || !token_is_ascii_alpha[t]) {
+            extra_tokens_all_alpha = 0;
+            break;
+        }
+    }
     for (uint32_t d = 0; d < hdr.dirCount; d++) {
         uint64_t o0 = dir_offs[d];
         uint64_t o1 = dir_offs[d + 1];
@@ -1463,6 +1568,11 @@ size_t yuan_yfl4_search(
 
     size_t hit_count = 0;
     size_t py_count = 0;
+    size_t py_nonpref_cursor = 0;
+    uint8_t *py_is_pref = NULL;
+    if (any_ascii_alpha && out_pinyin_candidates && max_pinyin_candidates > 0) {
+        py_is_pref = (uint8_t *)calloc(max_pinyin_candidates, sizeof(uint8_t));
+    }
     int is_single = (nt == 1);
     const uint8_t *single_tok = tok_bufs[0];
     size_t single_len = tok_lens[0];
@@ -1475,6 +1585,10 @@ size_t yuan_yfl4_search(
         if (dm & (1u << 9)) continue; /* hidden dir */
         if ((uint64_t)e.nameOff + (uint64_t)e.nameLen > hdr.nameArenaLen) continue;
 
+        uint64_t do0 = dir_offs[e.parentIdx];
+        uint64_t do1 = dir_offs[e.parentIdx + 1];
+        const uint8_t *dp = dir_arena + do0;
+        size_t dl = (size_t)(do1 - do0);
         const uint8_t *np = name_arena + e.nameOff;
         size_t nl = e.nameLen;
         uint8_t in_pref = (dm & (1u << 8)) ? 1 : 0;
@@ -1484,6 +1598,7 @@ size_t yuan_yfl4_search(
         int name_exact = 0;
         int name_prefix = 0;
         int name_substr_count = 0;
+        int used_subseq = 0;
 
         if (is_single) {
             if (yfl4_equals_ci(np, nl, single_tok, single_len)) {
@@ -1497,18 +1612,26 @@ size_t yuan_yfl4_search(
             } else if (yfl4_contains_ci(np, nl, single_tok, single_len)) {
                 name_substr_count = 1;
                 matched_mask = 1u;
+            } else if (matched_mask == 0 && tok_has_slash[0] && yfl4_joined_path_contains_ci(dp, dl, np, nl, single_tok, single_len)) {
+                matched_mask = 1u;
             } else if (matched_mask == 0 && single_len >= 2 && yfl4_subseq_ci(np, nl, single_tok, single_len)) {
-                YFL4SearchHit h = { i, 450, in_pref, 0, 0 };
-                yfl4_topk_insert(out_hits, &hit_count, max_hits, h);
-                continue;
+                matched_mask = 1u;
+                used_subseq = 1;
             }
         } else {
-            uint16_t missing = all_tok_mask & (uint16_t)(~dir_tok_mask);
             int name_matches_all = 1;
             for (size_t t = 0; t < nt; t++) {
+                uint16_t bit = (uint16_t)(1u << t);
                 if (yfl4_contains_ci(np, nl, tok_bufs[t], tok_lens[t])) {
-                    matched_mask |= (uint16_t)(1u << t);
+                    matched_mask |= bit;
                     name_substr_count++;
+                } else if (tok_has_slash[t] && yfl4_joined_path_contains_ci(dp, dl, np, nl, tok_bufs[t], tok_lens[t])) {
+                    matched_mask |= bit;
+                    name_matches_all = 0;
+                } else if (!(dir_tok_mask & bit) && tok_lens[t] >= 2 && yfl4_subseq_ci(np, nl, tok_bufs[t], tok_lens[t])) {
+                    matched_mask |= bit;
+                    used_subseq = 1;
+                    name_matches_all = 0;
                 } else {
                     name_matches_all = 0;
                 }
@@ -1516,28 +1639,46 @@ size_t yuan_yfl4_search(
             if (name_matches_all) {
                 name_prefix = yfl4_prefix_ci(np, nl, tok_bufs[0], tok_lens[0]);
             }
-            (void)missing;
         }
 
         if (matched_mask == all_tok_mask) {
-            int32_t score = 500;
-            if (name_exact) score = 1000;
-            else if (name_prefix) score = 850;
-            else if (name_substr_count == (int)nt) score = 700;
-            else if (name_substr_count > 0) score = 550 + name_substr_count * 25;
-            YFL4SearchHit h = { i, score, in_pref, 0, 0 };
-            yfl4_topk_insert(out_hits, &hit_count, max_hits, h);
-            continue;
+            if (token_count <= 8 || yfl4_extra_tokens_match(tokens, token_lens, token_count, dp, dl, np, nl)) {
+                int32_t score = used_subseq ? 450 : 500;
+                if (!used_subseq) {
+                    if (name_exact) score = 1000;
+                    else if (name_prefix) score = 850;
+                    else if (name_substr_count == (int)nt) score = 700;
+                    else if (name_substr_count > 0) score = 550 + name_substr_count * 25;
+                }
+                YFL4SearchHit h = { i, score, in_pref, 0, 0 };
+                yfl4_topk_insert(out_hits, &hit_count, max_hits, h);
+                continue;
+            }
         }
 
         /* Collect non-ASCII entries / CJK dirs for lazy Pinyin evaluation in Swift. */
-        if (any_ascii_alpha && out_pinyin_candidates && py_count < max_pinyin_candidates) {
-            if ((e.flags & YFL4_FLAG_NON_ASCII) || (dm & (1u << 10))) {
-                out_pinyin_candidates[py_count++] = i;
+        if (any_ascii_alpha && out_pinyin_candidates && ((e.flags & YFL4_FLAG_NON_ASCII) || (dm & (1u << 10)))) {
+            uint16_t unmatched = all_tok_mask & (uint16_t)(~matched_mask);
+            if ((unmatched & (uint16_t)(~ascii_alpha_mask)) == 0 && (token_count <= 8 || extra_tokens_all_alpha)) {
+                if (py_count < max_pinyin_candidates) {
+                    out_pinyin_candidates[py_count] = i;
+                    if (py_is_pref) py_is_pref[py_count] = in_pref;
+                    py_count++;
+                } else if (in_pref && py_is_pref) {
+                    while (py_nonpref_cursor < max_pinyin_candidates && py_is_pref[py_nonpref_cursor]) {
+                        py_nonpref_cursor++;
+                    }
+                    if (py_nonpref_cursor < max_pinyin_candidates) {
+                        out_pinyin_candidates[py_nonpref_cursor] = i;
+                        py_is_pref[py_nonpref_cursor] = 1;
+                        py_nonpref_cursor++;
+                    }
+                }
             }
         }
     }
 
+    free(py_is_pref);
     if (out_pinyin_count) *out_pinyin_count = py_count;
     free(dir_meta);
     for (size_t k = 0; k < nt; k++) free(tok_bufs[k]);

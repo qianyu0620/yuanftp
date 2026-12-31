@@ -17,6 +17,47 @@ public struct UploadOutcome: Sendable {
     }
 }
 
+public enum RemoteConnectionErrorClassifier {
+    private static func matchesLimitText(_ msg: String) -> Bool {
+        let lower = msg.lowercased()
+        if lower.contains("too many")
+            || lower.contains("session limit")
+            || lower.contains("user limit")
+            || lower.contains("connection limit")
+            || lower.contains("connections from")
+            || lower.contains("sessions from")
+            || lower.contains("allowed concurrently")
+            || lower.contains("already logged")
+            || lower.contains("per ip")
+            || lower.contains("same ip") {
+            return true
+        }
+        return lower.contains("max")
+            && (lower.contains("conn")
+                || lower.contains("session")
+                || lower.contains("user")
+                || lower.contains("client")
+                || lower.contains("login"))
+    }
+
+    public static func isSessionLimitError(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        guard let yErr = error as? YuanFTPError else { return false }
+        switch yErr {
+        case .protocolError(let code, let msg):
+            if code == 421 { return true }
+            if let code, (400...599).contains(code), matchesLimitText(msg) {
+                return true
+            }
+            return false
+        case .authenticationFailed(let msg), .connectionFailed(let msg):
+            return matchesLimitText(msg)
+        default:
+            return false
+        }
+    }
+}
+
 public struct RemoteIndexProbeOutcome: Sendable {
     public let workers: [any RemoteClient]
     public let mode: RemoteIndexConcurrencyMode
@@ -24,6 +65,7 @@ public struct RemoteIndexProbeOutcome: Sendable {
     public let effectiveWorkers: Int
     public let serverLimited: Bool
     public let usesSharedSingleChannel: Bool
+    public let hitSessionLimit: Bool
 
     public init(
         workers: [any RemoteClient],
@@ -31,7 +73,8 @@ public struct RemoteIndexProbeOutcome: Sendable {
         requestedWorkers: Int,
         effectiveWorkers: Int,
         serverLimited: Bool,
-        usesSharedSingleChannel: Bool
+        usesSharedSingleChannel: Bool,
+        hitSessionLimit: Bool = false
     ) {
         self.workers = workers
         self.mode = mode
@@ -39,6 +82,7 @@ public struct RemoteIndexProbeOutcome: Sendable {
         self.effectiveWorkers = effectiveWorkers
         self.serverLimited = serverLimited
         self.usesSharedSingleChannel = usesSharedSingleChannel
+        self.hitSessionLimit = hitSessionLimit
     }
 }
 
@@ -52,15 +96,29 @@ public enum RemoteIndexWorkerPoolProber {
         secret: String,
         seed: RemoteWorkerSeed?,
         baseTimeoutSeconds: Int,
+        maxAllowedWorkers: Int? = nil,
         isCancelled: (@Sendable () async -> Bool)? = nil,
         onWorkerConnected: (@Sendable ([any RemoteClient]) async -> Void)? = nil
     ) async -> RemoteIndexProbeOutcome {
         let requested = (mode == .autoMaximize)
             ? AppSettings.autoMaximizeWorkerCeiling
             : max(1, min(AppSettings.maxManualIndexConcurrency, manualCount))
+        let effectiveCap = maxAllowedWorkers.map { max(0, min(requested, $0)) } ?? requested
+        if effectiveCap == 0 {
+            return RemoteIndexProbeOutcome(
+                workers: [],
+                mode: mode,
+                requestedWorkers: requested,
+                effectiveWorkers: 1,
+                serverLimited: true,
+                usesSharedSingleChannel: true,
+                hitSessionLimit: true
+            )
+        }
 
         var connected: [any RemoteClient] = []
         var rejectedByServer = false
+        var hitLimit = false
 
         func shouldAbort() async -> Bool {
             if Task.isCancelled { return true }
@@ -68,7 +126,7 @@ public enum RemoteIndexWorkerPoolProber {
             return false
         }
 
-        for idx in 0..<requested {
+        for idx in 0..<effectiveCap {
             if await shouldAbort() {
                 for w in connected { await w.disconnect() }
                 return RemoteIndexProbeOutcome(
@@ -77,7 +135,8 @@ public enum RemoteIndexWorkerPoolProber {
                     requestedWorkers: requested,
                     effectiveWorkers: 0,
                     serverLimited: false,
-                    usesSharedSingleChannel: false
+                    usesSharedSingleChannel: false,
+                    hitSessionLimit: false
                 )
             }
             if idx > 0 {
@@ -90,14 +149,13 @@ public enum RemoteIndexWorkerPoolProber {
                         requestedWorkers: requested,
                         effectiveWorkers: 0,
                         serverLimited: false,
-                        usesSharedSingleChannel: false
+                        usesSharedSingleChannel: false,
+                        hitSessionLimit: false
                     )
                 }
             }
 
-            let probeTimeout = connected.isEmpty
-                ? min(max(3, baseTimeoutSeconds), 8)
-                : min(max(2, baseTimeoutSeconds), 4)
+            let probeTimeout = baseTimeoutSeconds <= 5 ? max(3, baseTimeoutSeconds) : max(10, baseTimeoutSeconds)
             let candidate = RemoteClientFactory.makeClient(profile: workerProfile, timeoutSeconds: probeTimeout)
             do {
                 _ = try await candidate.connectAsWorker(secret: secret, seed: seed) { _, _ in }
@@ -110,7 +168,8 @@ public enum RemoteIndexWorkerPoolProber {
                         requestedWorkers: requested,
                         effectiveWorkers: 0,
                         serverLimited: false,
-                        usesSharedSingleChannel: false
+                        usesSharedSingleChannel: false,
+                        hitSessionLimit: false
                     )
                 }
                 connected.append(candidate)
@@ -119,7 +178,8 @@ public enum RemoteIndexWorkerPoolProber {
                 }
             } catch {
                 await candidate.disconnect()
-                rejectedByServer = true
+                hitLimit = RemoteConnectionErrorClassifier.isSessionLimitError(error)
+                rejectedByServer = hitLimit || !connected.isEmpty
                 break
             }
         }
@@ -130,8 +190,9 @@ public enum RemoteIndexWorkerPoolProber {
             mode: mode,
             requestedWorkers: requested,
             effectiveWorkers: usesShared ? 1 : connected.count,
-            serverLimited: rejectedByServer,
-            usesSharedSingleChannel: usesShared
+            serverLimited: rejectedByServer || (effectiveCap < requested),
+            usesSharedSingleChannel: usesShared,
+            hitSessionLimit: hitLimit
         )
     }
 }
@@ -189,6 +250,8 @@ public protocol RemoteClient: Sendable {
         log: @escaping LogCallback
     ) async throws -> DirectoryListingResult
 
+    func signalBackgroundYield() async
+
     func downloadFile(
         item: RemoteItem,
         to localURL: URL,
@@ -243,6 +306,8 @@ public extension RemoteClient {
     ) async throws -> DirectoryListingResult {
         try await listDirectoryForIndex(path: path, encodingOverride: encodingOverride, log: log)
     }
+
+    func signalBackgroundYield() async {}
 
     func downloadRange(
         item: RemoteItem,
@@ -313,9 +378,10 @@ private final class GracefulCancelBox: @unchecked Sendable {
 public func runCancellableBlocking<T: Sendable>(
     on queue: DispatchQueue,
     graceMsBeforeCancel: Int = 0,
+    flag suppliedFlag: CancelFlag? = nil,
     _ work: @escaping @Sendable (CancelFlag) throws -> T
 ) async throws -> T {
-    let flag = CancelFlag()
+    let flag = suppliedFlag ?? CancelFlag()
     let grace = GracefulCancelBox(flag: flag, graceMs: graceMsBeforeCancel)
     return try await withTaskCancellationHandler {
         try await withCheckedThrowingContinuation { cont in

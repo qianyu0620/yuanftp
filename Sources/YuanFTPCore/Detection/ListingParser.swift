@@ -167,11 +167,33 @@ public enum ListingParser {
     }
 
     public static func normalizeRemotePath(_ path: String) -> String {
+        let utf8 = path.utf8
+        if utf8.isEmpty { return "/" }
+        if let first = utf8.first, first == 0x2F {
+            if utf8.count == 1 { return "/" }
+            var clean = true
+            var prevSlash = false
+            for b in utf8 {
+                if b == 0x0A || b == 0x0D { clean = false; break }
+                if b == 0x2F {
+                    if prevSlash { clean = false; break }
+                    prevSlash = true
+                } else {
+                    prevSlash = false
+                }
+            }
+            if clean && !prevSlash {
+                return path
+            }
+        }
         if path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return "/"
         }
         var p = path.trimmingCharacters(in: .newlines)
         if !p.hasPrefix("/") { p = "/" + p }
+        while p.contains("//") {
+            p = p.replacingOccurrences(of: "//", with: "/")
+        }
         while p.count > 1 && p.hasSuffix("/") {
             p.removeLast()
         }
@@ -180,9 +202,10 @@ public enum ListingParser {
 
     public static func parentRemotePath(of path: String) -> String {
         let normalized = normalizeRemotePath(path)
-        if normalized == "/" { return "/" }
-        if let idx = normalized.lastIndex(of: "/") {
-            if idx == normalized.startIndex { return "/" }
+        let utf8 = normalized.utf8
+        if utf8.count <= 1 { return "/" }
+        if let idx = utf8.lastIndex(of: 0x2F) {
+            if idx == utf8.startIndex { return "/" }
             return String(normalized[..<idx])
         }
         return "/"
@@ -317,7 +340,8 @@ public enum ListingParser {
         var rawType = ""
         var size: Int64 = 0
         var modUTC: Date?
-        var perms: String?
+        var mlsdPerm: String?
+        var unixMode: String?
 
         var hasType = false
         for part in factsStr.split(separator: ";") {
@@ -338,9 +362,9 @@ public enum ListingParser {
             case "modify":
                 modUTC = TimeCalibrator.parseUTCCompactTimestamp(val)
             case "unix.mode":
-                perms = val
+                unixMode = val
             case "perm":
-                if perms == nil { perms = val }
+                mlsdPerm = val
             default:
                 break
             }
@@ -350,10 +374,11 @@ public enum ListingParser {
             isDir = true
         } else if rawType.contains("slink") || rawType.contains("symlink") {
             isSymlink = true
-            if let p = perms?.lowercased(), (p.contains("e") || p.contains("l")) {
+            if let p = mlsdPerm?.lowercased(), (p.contains("e") || p.contains("l")) {
                 isDir = true
             }
         }
+        let perms = unixMode ?? mlsdPerm
 
         return RawParsedEntry(
             rawNameBytes: rawNameBytes,
@@ -465,7 +490,7 @@ public enum ListingParser {
         if line.starts(with: Data("total ".utf8)) { return nil }
 
         let tokens = tokenizeByteRanges(line)
-        guard tokens.count >= 9 else { return nil }
+        guard tokens.count >= 8 else { return nil }
 
         let permTok = asciiString(line, tokens[0])
         guard permTok.count >= 10,
@@ -477,22 +502,57 @@ public enum ListingParser {
         let isDir = (first == "d")
         let isSymlink = (first == "l")
         let ownerTok = asciiString(line, tokens[2])
-        let sizeTok = asciiString(line, tokens[4])
-        let size = Int64(sizeTok) ?? 0
 
-        // Standard: month=tokens[5], day=tokens[6], time/year=tokens[7], name=tokens[8...]
-        let monthTok = String(bytes: line[tokens[5]], encoding: .utf8) ?? asciiString(line, tokens[5])
-        let dayTok = String(bytes: line[tokens[6]], encoding: .utf8) ?? asciiString(line, tokens[6])
-        let thirdTok = asciiString(line, tokens[7])
+        func decodeToken(_ idx: Int) -> String {
+            let d = Data(line[tokens[idx]])
+            return String(data: d, encoding: .utf8)
+                ?? String(data: d, encoding: RemoteEncodingOption.gb18030.stringEncoding)
+                ?? asciiString(line, tokens[idx])
+        }
 
-        let naiveDate = TimeCalibrator.parseUnixDate(
-            monthToken: monthTok,
-            dayToken: dayTok,
-            thirdToken: thirdTok,
-            referenceDate: referenceDate
-        )
+        var matchedDate: Date?
+        var dateAnchorIdx = -1
+        var dateEndIdx = -1
+        let maxAnchor = min(tokens.count - 3, 8)
+        if maxAnchor >= 3 {
+            for dIdx in 3...maxAnchor {
+                if dIdx + 3 < tokens.count {
+                    if let dt = TimeCalibrator.parseUnixDate(
+                        monthToken: decodeToken(dIdx),
+                        dayToken: decodeToken(dIdx + 1),
+                        thirdToken: asciiString(line, tokens[dIdx + 2]),
+                        referenceDate: referenceDate
+                    ) {
+                        matchedDate = dt
+                        dateAnchorIdx = dIdx
+                        dateEndIdx = dIdx + 2
+                        break
+                    }
+                }
+                if dIdx + 2 < tokens.count {
+                    let t0 = asciiString(line, tokens[dIdx])
+                    let t1 = asciiString(line, tokens[dIdx + 1])
+                    if t0.count == 10 && t0.contains("-") && t1.contains(":") {
+                        if let dt = TimeCalibrator.parseWindowsDate(dateToken: t0, timeToken: t1) {
+                            matchedDate = dt
+                            dateAnchorIdx = dIdx
+                            dateEndIdx = dIdx + 1
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        guard let naiveDate = matchedDate, dateAnchorIdx >= 3, dateEndIdx >= dateAnchorIdx else {
+            return nil
+        }
 
-        var rawName = Data(line[tokens[8].lowerBound..<line.endIndex])
+        let sizeTok = asciiString(line, tokens[dateAnchorIdx - 1])
+        let size: Int64 = (first == "b" || first == "c") ? 0 : (Int64(sizeTok) ?? 0)
+
+        let afterTimeIdx = line.index(after: tokens[dateEndIdx].upperBound)
+        let nameStart = afterTimeIdx <= line.endIndex ? afterTimeIdx : tokens[dateEndIdx + 1].lowerBound
+        var rawName = Data(line[nameStart..<line.endIndex])
         var symlinkTarget: Data?
         if isSymlink {
             let arrow = Data(" -> ".utf8)

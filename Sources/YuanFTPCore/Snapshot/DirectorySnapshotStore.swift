@@ -144,6 +144,7 @@ public struct SubfolderUpdateSummary: Identifiable, Sendable {
 /// - Refreshes/re-entries to P during the same session keep diffing against `sessionBaselines[P]`
 ///   until the user explicitly clicks 「已知晓」 (`acknowledge`) or disconnects (`resetSession`).
 public final class DirectorySnapshotStore: @unchecked Sendable {
+    public static let shared = DirectorySnapshotStore()
     private let fileURL: URL
     private let lock = NSLock()
     private let ioQueue = DispatchQueue(label: "com.yuanftp.snapshots.io", qos: .utility)
@@ -187,18 +188,43 @@ public final class DirectorySnapshotStore: @unchecked Sendable {
         "\(name)\u{0000}\(rawNameBytes.base64EncodedString())"
     }
 
-    public func acknowledge(serverKey: String, path: String, currentItems: [RemoteItem]) -> DirectoryDiffResult {
+    private func purgeRemovedChildDirectorySubtreesLocked(
+        serverKey: String,
+        previousSnapshot: DirectorySnapshot?,
+        currentItems: [RemoteItem]
+    ) {
+        guard let previousSnapshot else { return }
+        let currentDirPaths = Set(currentItems.filter(\.isDirectory).map { ListingParser.normalizeRemotePath($0.path) })
+        for oldEntry in previousSnapshot.entries.values where oldEntry.isDirectory {
+            let oldNorm = ListingParser.normalizeRemotePath(oldEntry.path)
+            guard !currentDirPaths.contains(oldNorm) else { continue }
+            let childKey = Self.makeKey(serverKey: serverKey, path: oldNorm)
+            let childPrefix = childKey + "/"
+            for k in Array(snapshots.keys) where k == childKey || k.hasPrefix(childPrefix) {
+                snapshots.removeValue(forKey: k)
+            }
+            for k in Array(sessionBaselines.keys) where k == childKey || k.hasPrefix(childPrefix) {
+                sessionBaselines.removeValue(forKey: k)
+            }
+        }
+    }
+
+    public func acknowledge(serverKey: String, path: String, currentItems: [RemoteItem], persist: Bool = true) -> DirectoryDiffResult {
         let normalizedPath = ListingParser.normalizeRemotePath(path)
         let key = Self.makeKey(serverKey: serverKey, path: normalizedPath)
         let now = Date()
         let newSnapshot = makeSnapshot(key: key, serverKey: serverKey, path: normalizedPath, items: currentItems, visitedAt: now)
 
         lock.lock()
+        let prev = snapshots[key] ?? (sessionBaselines[key] ?? nil)
+        purgeRemovedChildDirectorySubtreesLocked(serverKey: serverKey, previousSnapshot: prev, currentItems: currentItems)
         snapshots[key] = newSnapshot
         sessionBaselines[key] = newSnapshot
         mutationGeneration &+= 1
         lock.unlock()
-        ioQueue.sync { self.persistLatestOnIOQueue() }
+        if persist {
+            ioQueue.sync { self.persistLatestOnIOQueue() }
+        }
 
         return DirectoryDiffResult(
             directoryKey: key,
@@ -239,6 +265,8 @@ public final class DirectorySnapshotStore: @unchecked Sendable {
             baseline = diskPrevious
         }
         // Persist latest state immediately so quitting the app remembers this visit.
+        let previousSnapshot = snapshots[key]
+        purgeRemovedChildDirectorySubtreesLocked(serverKey: serverKey, previousSnapshot: previousSnapshot, currentItems: items)
         snapshots[key] = newSnapshot
         mutationGeneration &+= 1
         lock.unlock()
@@ -290,6 +318,30 @@ public final class DirectorySnapshotStore: @unchecked Sendable {
         let key = Self.makeKey(serverKey: serverKey, path: normalizedPath)
 
         lock.lock()
+        // Case 0: If this directory lives under a newly added parent folder, keep its empty baseline
+        // pinned AND persisted so nested new files remain `.added` across restarts until acknowledged.
+        if parentWasNewlyAdded {
+            if let existingPinned = sessionBaselines[key], let validPinned = existingPinned {
+                lock.unlock()
+                return computeDiff(key: key, path: normalizedPath, baseline: validPinned, currentItems: items)
+            }
+            let emptyBaseline = DirectorySnapshot(
+                directoryKey: key,
+                serverKey: serverKey,
+                path: normalizedPath,
+                lastVisitedAt: now,
+                entries: [:]
+            )
+            snapshots[key] = emptyBaseline
+            sessionBaselines[key] = emptyBaseline
+            mutationGeneration &+= 1
+            lock.unlock()
+            if persistFirstBaseline {
+                ioQueue.sync { self.persistLatestOnIOQueue() }
+            }
+            return computeDiff(key: key, path: normalizedPath, baseline: emptyBaseline, currentItems: items)
+        }
+
         let effectiveBaseline: DirectorySnapshot?
         if let outer = sessionBaselines[key], let validPinned = outer {
             effectiveBaseline = validPinned
@@ -306,21 +358,7 @@ public final class DirectorySnapshotStore: @unchecked Sendable {
             return computeDiff(key: key, path: normalizedPath, baseline: baseline, currentItems: items)
         }
 
-        // Case 2: No baseline yet, and this directory is inside a newly added folder -> treat every item as `.added`.
-        if parentWasNewlyAdded {
-            let emptyBaseline = DirectorySnapshot(
-                directoryKey: key,
-                serverKey: serverKey,
-                path: normalizedPath,
-                lastVisitedAt: now,
-                entries: [:]
-            )
-            sessionBaselines[key] = emptyBaseline
-            lock.unlock()
-            return computeDiff(key: key, path: normalizedPath, baseline: emptyBaseline, currentItems: items)
-        }
-
-        // Case 3: Truly first baseline for this subscribed folder -> save initial baseline to disk
+        // Case 2: Truly first baseline for this subscribed folder -> save initial baseline to disk
         // and pin it as a concrete snapshot in-session so subsequent checks in the same session detect changes.
         let newSnapshot = makeSnapshot(key: key, serverKey: serverKey, path: normalizedPath, items: items, visitedAt: now)
         snapshots[key] = newSnapshot
@@ -543,7 +581,6 @@ public final class DirectorySnapshotStore: @unchecked Sendable {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.sortedKeys]
         if let data = try? encoder.encode(snapshotMap) {
             try? data.write(to: fileURL, options: .atomic)
         }

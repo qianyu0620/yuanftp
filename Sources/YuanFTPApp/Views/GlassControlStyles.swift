@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import YuanFTPCore
 import UniformTypeIdentifiers
 
 /// Clean outlined single-line text input with crisp 1.5pt border and focus ring (no drop shadows).
@@ -268,7 +269,7 @@ struct FinderGlobalSearchButton: View {
             HStack(spacing: 1) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: compact ? 10.5 : 11.5, weight: .medium))
-                Text("全")
+                Text(AppSettings.shared.t("search.globalBadge"))
                     .font(.system(size: compact ? 7.5 : 8.5, weight: .semibold))
                     .baselineOffset(-0.5)
             }
@@ -292,10 +293,26 @@ struct FinderGlobalSearchButton: View {
     }
 }
 
+/// Compact `?` hover help badge using the persistent multi-line tooltip controller.
+struct HoverHelpQuestionBadge: View {
+    let helpText: String
+    @State private var isHovered = false
+
+    var body: some View {
+        Image(systemName: "questionmark.circle")
+            .font(.system(size: 12.5))
+            .foregroundStyle(isHovered ? Color.accentColor : Color.secondary.opacity(0.8))
+            .contentShape(Circle())
+            .onHover { isHovered = $0 }
+            .persistentTooltip(helpText)
+            .accessibilityLabel(helpText)
+    }
+}
+
 // MARK: - Persistent Hover Tooltip Controller (Immune to NSToolTipManager Auto-Dismissal)
 
 private final class TooltipBubbleNSView: NSView {
-    private let label = NSTextField(labelWithString: "")
+    private let label = NSTextField(wrappingLabelWithString: "")
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -305,14 +322,15 @@ private final class TooltipBubbleNSView: NSView {
 
         label.font = .systemFont(ofSize: 11.5, weight: .medium)
         label.textColor = .labelColor
-        label.lineBreakMode = .byTruncatingTail
+        label.maximumNumberOfLines = 0
+        label.lineBreakMode = .byWordWrapping
         label.translatesAutoresizingMaskIntoConstraints = false
         addSubview(label)
         NSLayoutConstraint.activate([
             label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
             label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            label.topAnchor.constraint(equalTo: topAnchor, constant: 4),
-            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4)
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 5),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -5)
         ])
         refreshColors()
     }
@@ -334,7 +352,19 @@ private final class TooltipBubbleNSView: NSView {
     }
 
     func setText(_ text: String) -> NSSize {
+        let maxTextWidth: CGFloat = 320
+        let attrs: [NSAttributedString.Key: Any] = [.font: label.font ?? NSFont.systemFont(ofSize: 11.5, weight: .medium)]
+        let measured = (text as NSString).size(withAttributes: attrs)
         label.stringValue = text
+        let hasNewline = text.contains("\n")
+        if !hasNewline && measured.width <= maxTextWidth {
+            label.preferredMaxLayoutWidth = ceil(measured.width) + 2
+            label.lineBreakMode = .byTruncatingTail
+        } else {
+            label.preferredMaxLayoutWidth = maxTextWidth
+            label.lineBreakMode = .byWordWrapping
+        }
+        label.invalidateIntrinsicContentSize()
         layoutSubtreeIfNeeded()
         return fittingSize
     }
@@ -357,6 +387,9 @@ final class PersistentTooltipController {
     private var currentTextProvider: (() -> String)?
     private var suppressUntil: CFAbsoluteTime = 0
     private var lastEvaluatedMousePt: NSPoint = .zero
+    private var lastEvalTimestamp: CFAbsoluteTime = 0
+    private var currentAnchorScreenRect: NSRect = .zero
+    private weak var currentActiveWindow: NSWindow?
 
     private init() {
         panel = NSPanel(
@@ -473,6 +506,14 @@ final class PersistentTooltipController {
               CFAbsoluteTimeGetCurrent() >= suppressUntil else { return nil }
         guard let rootWin = NSApp.keyWindow ?? NSApp.mainWindow, rootWin.isVisible else { return nil }
         let activeWin = rootWin.attachedSheet ?? rootWin
+        guard activeWin.frame.contains(screenPt) else { return nil }
+        // Fast in-process z-order check avoids costly `_CGSFindWindow` WindowServer Mach IPC on every 240Hz mouse move.
+        for win in NSApp.orderedWindows where win.isVisible && win !== panel && win.alphaValue > 0.01 {
+            if win.frame.contains(screenPt) {
+                if win !== activeWin { return nil }
+                break
+            }
+        }
 
         if let toolbar = activeWin.toolbar,
            let tbMatch = matchToolbarItem(in: toolbar.items, activeWin: activeWin, screenPt: screenPt) {
@@ -487,10 +528,12 @@ final class PersistentTooltipController {
                   !anchor.tooltipText.isEmpty,
                   anchor.bounds.width > 0,
                   anchor.bounds.height > 0 else { continue }
+            let vis = anchor.visibleRect
+            guard !vis.isEmpty else { continue }
             if let sv = anchor.superview, sv.toolTip != nil {
                 sv.toolTip = nil
             }
-            let rect = activeWin.convertToScreen(anchor.convert(anchor.bounds, to: nil))
+            let rect = activeWin.convertToScreen(anchor.convert(vis, to: nil))
             if rect.contains(screenPt) {
                 let area = rect.width * rect.height
                 if area < bestArea {
@@ -502,8 +545,17 @@ final class PersistentTooltipController {
                         text: text,
                         rect: rect,
                         rectProvider: { [weak activeWin, weak anchor] in
-                            guard let w = activeWin, let a = anchor, a.window === w, !a.isHiddenOrHasHiddenAncestor else { return nil }
-                            return w.convertToScreen(a.convert(a.bounds, to: nil))
+                            guard let w = activeWin, let a = anchor,
+                                  a.window === w, w.isVisible,
+                                  !a.isHiddenOrHasHiddenAncestor else { return nil }
+                            if let keyWin = NSApp.keyWindow ?? NSApp.mainWindow,
+                               let topWin = keyWin.attachedSheet ?? Optional(keyWin),
+                               w !== topWin {
+                                return nil
+                            }
+                            let v = a.visibleRect
+                            guard !v.isEmpty else { return nil }
+                            return w.convertToScreen(a.convert(v, to: nil))
                         },
                         textProvider: { [weak anchor] in
                             anchor?.tooltipText ?? ""
@@ -516,9 +568,18 @@ final class PersistentTooltipController {
     }
 
     private func evaluateHover(at screenPt: NSPoint) {
-        if currentTargetKey != nil && hypot(screenPt.x - lastEvaluatedMousePt.x, screenPt.y - lastEvaluatedMousePt.y) < 1.5 {
+        let now = CFAbsoluteTimeGetCurrent()
+        if currentTargetKey != nil && currentAnchorScreenRect.contains(screenPt) {
+            if hypot(screenPt.x - lastEvaluatedMousePt.x, screenPt.y - lastEvaluatedMousePt.y) < 1.5 {
+                return
+            }
+            if now - lastEvalTimestamp < 0.016 {
+                return
+            }
+        } else if now - lastEvalTimestamp < 0.016 {
             return
         }
+        lastEvalTimestamp = now
         lastEvaluatedMousePt = screenPt
         guard let match = findHoverMatch(at: screenPt) else {
             hoverDelayTask?.cancel()
@@ -526,6 +587,8 @@ final class PersistentTooltipController {
             return
         }
 
+        currentAnchorScreenRect = match.rect
+        currentActiveWindow = (NSApp.keyWindow ?? NSApp.mainWindow).map { $0.attachedSheet ?? $0 }
         if match.key == currentTargetKey {
             currentRectProvider = match.rectProvider
             currentTextProvider = match.textProvider
@@ -550,12 +613,20 @@ final class PersistentTooltipController {
     }
 
     private func presentCurrentIfStillHovered() {
+        let mousePt = NSEvent.mouseLocation
         guard NSApp.isActive,
               CFAbsoluteTimeGetCurrent() >= suppressUntil,
               let rect = currentRectProvider?(),
-              rect.contains(NSEvent.mouseLocation) else {
+              rect.contains(mousePt) else {
             hideTooltip()
             return
+        }
+        if let activeWin = currentActiveWindow {
+            let topWindowNum = NSWindow.windowNumber(at: mousePt, belowWindowWithWindowNumber: panel.windowNumber)
+            if topWindowNum != activeWin.windowNumber {
+                hideTooltip()
+                return
+            }
         }
         let liveText = currentTextProvider?() ?? currentTargetText
         guard !liveText.isEmpty else {
@@ -850,13 +921,10 @@ final class WidthTierObserverNSView: NSView {
             if v is PaneClipContainerView {
                 return v
             }
-            if v is NSHostingView<AnyView> || String(describing: type(of: v)).contains("NSHostingView") {
-                return v
-            }
             if let sv = v.superview, sv is NSSplitView {
                 return v
             }
-            if hostingFallback == nil && String(describing: type(of: v)).contains("NSHostingView") {
+            if hostingFallback == nil && (v is NSHostingView<AnyView> || String(describing: type(of: v)).contains("NSHostingView")) {
                 hostingFallback = v
             }
             cursor = v.superview

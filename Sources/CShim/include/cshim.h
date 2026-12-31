@@ -26,6 +26,20 @@
 extern "C" {
 #endif
 
+typedef int (*yuan_cancel_check_fn)(void *ctx);
+
+/// Opens a non-blocking TCP connection with timeout (in milliseconds) and optional cancel polling.
+/// Returns socket fd >= 0 on success, -ECANCELED if cancelled, or negative errno on failure.
+int yuan_tcp_connect_cancellable(
+    const char *host,
+    uint16_t port,
+    int timeout_ms,
+    char *peer_ip_out,
+    size_t peer_ip_len,
+    yuan_cancel_check_fn is_cancelled,
+    void *cancel_ctx
+);
+
 /// Opens a non-blocking TCP connection with timeout (in milliseconds).
 /// Returns socket fd >= 0 on success, or negative errno on failure.
 int yuan_tcp_connect(const char *host, uint16_t port, int timeout_ms, char *peer_ip_out, size_t peer_ip_len);
@@ -33,6 +47,10 @@ int yuan_tcp_connect(const char *host, uint16_t port, int timeout_ms, char *peer
 /// Creates a listening TCP socket bound to an ephemeral port on the local interface address.
 /// Returns listen fd >= 0 on success, or negative errno on failure.
 int yuan_tcp_listen(const char *bind_ip, uint16_t *port_out);
+
+/// Accepts an incoming TCP connection with timeout (in milliseconds) and optional cancel polling.
+/// Returns accepted socket fd >= 0, -ECANCELED if cancelled, or negative errno on failure.
+int yuan_tcp_accept_cancellable(int listen_fd, int timeout_ms, yuan_cancel_check_fn is_cancelled, void *cancel_ctx);
 
 /// Accepts an incoming TCP connection with timeout (in milliseconds).
 int yuan_tcp_accept(int listen_fd, int timeout_ms);
@@ -58,6 +76,10 @@ void yuan_ssl_ctx_configure(SSL_CTX *ctx, int trust_all);
 
 /// Sets SNI hostname on SSL handle.
 int yuan_ssl_set_sni(SSL *ssl, const char *hostname);
+
+/// Configures OpenSSL hostname or IP certificate verification when trust_all == 0.
+/// Returns 1 on success, 0 on failure.
+int yuan_ssl_set_hostname_verify(SSL *ssl, const char *hostname, int trust_all);
 
 /// Helper for libssh2 keyboard-interactive auth using a stored password.
 int yuan_libssh2_kbdint_auth(LIBSSH2_SESSION *session, const char *username, const char *password);

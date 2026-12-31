@@ -56,7 +56,21 @@ public enum FuzzyMatcher {
         }
         pinyinCacheLock.unlock()
 
-        let mutable = NSMutableString(string: text)
+        // Insert a space boundary between ASCII and non-ASCII scalars so CFStringTransform
+        // keeps syllable initials separate (e.g. "2026项目计划" -> "2026 xiang mu ji hua").
+        var spaced = ""
+        spaced.reserveCapacity(text.count + 8)
+        var prevIsASCII: Bool? = nil
+        for scalar in text.unicodeScalars {
+            let isASCII = scalar.value < 0x80
+            if let prev = prevIsASCII, prev != isASCII {
+                spaced.append(" ")
+            }
+            spaced.unicodeScalars.append(scalar)
+            prevIsASCII = isASCII
+        }
+
+        let mutable = NSMutableString(string: spaced)
         CFStringTransform(mutable, nil, kCFStringTransformToLatin, false)
         CFStringTransform(mutable, nil, kCFStringTransformStripCombiningMarks, false)
         let transformed = (mutable as String).lowercased()
@@ -64,18 +78,20 @@ public enum FuzzyMatcher {
         var full = ""
         full.reserveCapacity(transformed.count)
         var initials = ""
-        var inWord = false
+        var prevKind: UInt8 = 0 // 0=sep, 1=digit, 2=letter
 
         for scalar in transformed.unicodeScalars {
-            let isAlnum = (0x30...0x39).contains(scalar.value) || (0x61...0x7A).contains(scalar.value)
-            if isAlnum {
+            let isDigit = (0x30...0x39).contains(scalar.value)
+            let isLetter = (0x61...0x7A).contains(scalar.value)
+            if isDigit || isLetter {
+                let kind: UInt8 = isDigit ? 1 : 2
                 full.unicodeScalars.append(scalar)
-                if !inWord {
+                if kind != prevKind {
                     initials.unicodeScalars.append(scalar)
-                    inWord = true
+                    prevKind = kind
                 }
             } else {
-                inWord = false
+                prevKind = 0
             }
         }
         let result = (full, initials)

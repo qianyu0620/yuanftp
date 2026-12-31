@@ -6,7 +6,28 @@ public final class SocketTLSStream: @unchecked Sendable {
     public private(set) var fd: Int32 = -1
     public private(set) var peerIP: String = ""
     public private(set) var localIP: String = ""
-    public var cancelFlag: CancelFlag?
+    private let cancelLock = NSLock()
+    private var _cancelFlag: CancelFlag?
+    public var cancelFlag: CancelFlag? {
+        get {
+            cancelLock.lock()
+            defer { cancelLock.unlock() }
+            return _cancelFlag
+        }
+        set {
+            cancelLock.lock()
+            _cancelFlag = newValue
+            cancelLock.unlock()
+        }
+    }
+
+    public func cancelCurrentOperation() {
+        cancelLock.lock()
+        let flag = _cancelFlag
+        cancelLock.unlock()
+        flag?.cancel()
+    }
+
     private var sslCtx: OpaquePointer?
     private var ownsContext: Bool = false
     private var ssl: OpaquePointer?
@@ -18,12 +39,40 @@ public final class SocketTLSStream: @unchecked Sendable {
     public init() {}
 
     public func connect(host: String, port: Int, timeoutMs: Int32 = 15000) throws {
+        if cancelFlag?.isCancelled == true {
+            throw CancellationError()
+        }
         var ipBuf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-        let res = host.withCString { cHost in
-            yuan_tcp_connect(cHost, UInt16(clamping: port), timeoutMs, &ipBuf, ipBuf.count)
+        let res: Int32
+        if let flag = cancelFlag {
+            let cancelCheck: @convention(c) (UnsafeMutableRawPointer?) -> Int32 = { ctx in
+                guard let ctx else { return 0 }
+                let cf = Unmanaged<CancelFlag>.fromOpaque(ctx).takeUnretainedValue()
+                return cf.isCancelled ? 1 : 0
+            }
+            res = withExtendedLifetime(flag) {
+                host.withCString { cHost in
+                    yuan_tcp_connect_cancellable(
+                        cHost,
+                        UInt16(clamping: port),
+                        timeoutMs,
+                        &ipBuf,
+                        ipBuf.count,
+                        cancelCheck,
+                        Unmanaged.passUnretained(flag).toOpaque()
+                    )
+                }
+            }
+        } else {
+            res = host.withCString { cHost in
+                yuan_tcp_connect(cHost, UInt16(clamping: port), timeoutMs, &ipBuf, ipBuf.count)
+            }
         }
         if res < 0 {
             let err = -res
+            if err == ECANCELED {
+                throw CancellationError()
+            }
             if err == ETIMEDOUT {
                 throw YuanFTPError.timeout("连接 \(host):\(port) 超时")
             }
@@ -58,6 +107,10 @@ public final class SocketTLSStream: @unchecked Sendable {
         timeoutMs: Int32 = 15000
     ) throws {
         guard fd >= 0 else { throw YuanFTPError.tlsError("Socket 未连接") }
+        guard readBuffer.isEmpty else {
+            readBuffer.removeAll()
+            throw YuanFTPError.tlsError("拒绝 TLS 升级：控制通道存在未消费的明文注入数据")
+        }
 
         let ctx: OpaquePointer
         if let sharedContext {
@@ -76,9 +129,21 @@ public final class SocketTLSStream: @unchecked Sendable {
         guard let handle = SSL_new(ctx) else {
             throw YuanFTPError.tlsError(Self.lastOpenSSLError())
         }
+        var committed = false
+        defer {
+            if !committed {
+                SSL_free(handle)
+            }
+        }
         SSL_set_fd(handle, fd)
         hostname.withCString { cHost in
             _ = yuan_ssl_set_sni(handle, cHost)
+        }
+        let hostVerifyOK = hostname.withCString { cHost in
+            yuan_ssl_set_hostname_verify(handle, cHost, trustSelfSigned ? 1 : 0)
+        }
+        if hostVerifyOK == 0 {
+            throw YuanFTPError.tlsError("TLS 主机名校验配置失败：\(hostname)")
         }
         if let parentSSL = reuseSessionFrom?.ssl, let session = SSL_get1_session(parentSSL) {
             SSL_set_session(handle, session)
@@ -87,33 +152,30 @@ public final class SocketTLSStream: @unchecked Sendable {
 
         let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
         while true {
+            ERR_clear_error()
             let rc = SSL_connect(handle)
             if rc == 1 {
                 self.ssl = handle
+                committed = true
                 return
             }
             let sslErr = SSL_get_error(handle, rc)
             let remaining = Int32(max(100, deadline.timeIntervalSinceNow * 1000))
             if deadline.timeIntervalSinceNow <= 0 {
-                SSL_free(handle)
                 throw YuanFTPError.tlsError("TLS 握手超时")
             }
             if sslErr == SSL_ERROR_WANT_READ {
                 let pr = try waitForSocket(isWrite: 0, remainingMs: remaining)
                 if pr <= 0 {
-                    SSL_free(handle)
                     throw YuanFTPError.tlsError("TLS 握手等待读取超时")
                 }
             } else if sslErr == SSL_ERROR_WANT_WRITE {
                 let pr = try waitForSocket(isWrite: 1, remainingMs: remaining)
                 if pr <= 0 {
-                    SSL_free(handle)
                     throw YuanFTPError.tlsError("TLS 握手等待写入超时")
                 }
             } else {
-                let msg = Self.lastOpenSSLError()
-                SSL_free(handle)
-                throw YuanFTPError.tlsError(msg)
+                throw YuanFTPError.tlsError(Self.lastOpenSSLError())
             }
         }
     }
@@ -140,6 +202,7 @@ public final class SocketTLSStream: @unchecked Sendable {
                     throw YuanFTPError.timeout("发送数据超时")
                 }
                 if let ssl {
+                    ERR_clear_error()
                     let written = SSL_write(ssl, base.advanced(by: offset), Int32(chunkLen))
                     if written > 0 {
                         offset += Int(written)
@@ -264,6 +327,7 @@ public final class SocketTLSStream: @unchecked Sendable {
                 throw YuanFTPError.timeout("读取数据超时")
             }
             if let ssl {
+                ERR_clear_error()
                 let n = SSL_read(ssl, &buf, Int32(maxBytes))
                 if n > 0 {
                     return Data(buf[0..<Int(n)])
@@ -277,11 +341,22 @@ public final class SocketTLSStream: @unchecked Sendable {
                 } else if sslErr == SSL_ERROR_WANT_WRITE {
                     let pr = try waitForSocket(isWrite: 1, remainingMs: remMs)
                     if pr <= 0 { throw YuanFTPError.timeout("等待 TLS 写入超时") }
-                } else if sslErr == SSL_ERROR_SYSCALL && n == 0 {
-                    // Clean EOF without close_notify (common on vsftpd/IIS)
-                    return Data()
-                } else if sslErr == SSL_ERROR_SYSCALL && ERR_peek_error() == 0 {
-                    return Data()
+                } else if sslErr == SSL_ERROR_SYSCALL {
+                    if n == 0 {
+                        // Clean EOF without close_notify (common on vsftpd/IIS)
+                        return Data()
+                    }
+                    let err = errno
+                    if err == 0 && ERR_peek_error() == 0 {
+                        return Data()
+                    }
+                    if err == EINTR {
+                        continue
+                    }
+                    if ERR_peek_error() != 0 {
+                        throw YuanFTPError.tlsError(Self.lastOpenSSLError())
+                    }
+                    throw YuanFTPError.ioError("读取 TLS 数据失败：\(String(cString: strerror(err)))")
                 } else {
                     throw YuanFTPError.tlsError(Self.lastOpenSSLError())
                 }

@@ -72,6 +72,49 @@ public actor TFTPClientEngine: RemoteClient {
         return try await getFile(remoteFilename: remoteFile, to: localURL, progress: progress, log: log)
     }
 
+    private static func sameEndpoint(_ a: sockaddr_storage, _ b: sockaddr_storage) -> Bool {
+        var sa = a
+        var sb = b
+        guard sa.ss_family == sb.ss_family else { return false }
+        if sa.ss_family == sa_family_t(AF_INET) {
+            return withUnsafeBytes(of: &sa) { pa in
+                withUnsafeBytes(of: &sb) { pb in
+                    let ia = pa.load(as: sockaddr_in.self)
+                    let ib = pb.load(as: sockaddr_in.self)
+                    return ia.sin_port == ib.sin_port && ia.sin_addr.s_addr == ib.sin_addr.s_addr
+                }
+            }
+        } else if sa.ss_family == sa_family_t(AF_INET6) {
+            return withUnsafeBytes(of: &sa) { pa in
+                withUnsafeBytes(of: &sb) { pb in
+                    var ia = pa.load(as: sockaddr_in6.self)
+                    var ib = pb.load(as: sockaddr_in6.self)
+                    return ia.sin6_port == ib.sin6_port && memcmp(&ia.sin6_addr, &ib.sin6_addr, 16) == 0
+                }
+            }
+        }
+        return false
+    }
+
+    /// Waits for UDP readability in 50ms slices so cancellation aborts immediately.
+    /// Returns >0 when ready, 0 on timeout, <0 on fatal error.
+    private static func waitUDPReadable(fd: Int32, timeoutMs: Int32, flag: CancelFlag) throws -> Int32 {
+        var left = max(0, timeoutMs)
+        while left > 0 {
+            if flag.isCancelled { throw CancellationError() }
+            let slice = min(left, 50)
+            let pr = yuan_poll_fd(fd, 0, slice)
+            if flag.isCancelled { throw CancellationError() }
+            if pr > 0 { return pr }
+            if pr < 0 {
+                if errno == EINTR { continue }
+                return pr
+            }
+            left -= slice
+        }
+        return 0
+    }
+
     public func getFile(
         remoteFilename: String,
         to localURL: URL,
@@ -105,12 +148,13 @@ public actor TFTPClientEngine: RemoteClient {
             }
             defer { Darwin.close(fd) }
 
-            var blockSize = max(512, min(65464, configuredBlockSize))
+            let requestedBlockSize = max(512, min(65464, configuredBlockSize))
+            var blockSize = 512
             let request = Self.buildRequestPacket(
                 opcode: .rrq,
                 filename: remoteFilename,
                 mode: mode,
-                options: blockSize > 512 ? [("blksize", "\(blockSize)"), ("tsize", "0"), ("timeout", "\(timeoutSec)")] : [("tsize", "0")]
+                options: requestedBlockSize > 512 ? [("blksize", "\(requestedBlockSize)"), ("tsize", "0"), ("timeout", "\(timeoutSec)")] : [("tsize", "0")]
             )
 
             let dir = localURL.deletingLastPathComponent()
@@ -121,16 +165,17 @@ public actor TFTPClientEngine: RemoteClient {
             }
             defer { try? handle.close() }
 
-            log(.sent, "TFTP RRQ \(remoteFilename) (\(mode), blksize=\(blockSize))")
+            log(.sent, "TFTP RRQ \(remoteFilename) (\(mode), blksize=\(requestedBlockSize))")
 
             var peerAddr = serverAddr
             var peerLen = serverLen
             var tidLatched = false
+            var allowOACK = true
             var expectedBlock: UInt16 = 1
             var totalExpected: Int64 = 0
             var received: Int64 = 0
             var lastAckPacket = request
-            var recvBuf = [UInt8](repeating: 0, count: max(65536, blockSize + 64))
+            var recvBuf = [UInt8](repeating: 0, count: max(65536, requestedBlockSize + 64))
 
             func sendPacket(_ pkt: Data, to addr: inout sockaddr_storage, len: socklen_t) throws {
                 let sent = pkt.withUnsafeBytes { raw -> Int in
@@ -149,40 +194,70 @@ public actor TFTPClientEngine: RemoteClient {
 
             var retries = 0
             let maxRetries = 5
+            var retryDeadline = Date().addingTimeInterval(Double(timeoutSec))
 
             while true {
                 if flag.isCancelled { throw CancellationError() }
+                let remMs = Int32(max(1, retryDeadline.timeIntervalSinceNow * 1000))
+                if retryDeadline.timeIntervalSinceNow <= 0 {
+                    retries += 1
+                    if retries > maxRetries {
+                        throw YuanFTPError.timeout("TFTP 接收超时（重试 \(maxRetries) 次失败）")
+                    }
+                    try sendPacket(lastAckPacket, to: &peerAddr, len: peerLen)
+                    retryDeadline = Date().addingTimeInterval(Double(timeoutSec))
+                    continue
+                }
+                let pr = try Self.waitUDPReadable(fd: fd, timeoutMs: remMs, flag: flag)
+                if pr == 0 {
+                    retries += 1
+                    if retries > maxRetries {
+                        throw YuanFTPError.timeout("TFTP 接收超时（重试 \(maxRetries) 次失败）")
+                    }
+                    try sendPacket(lastAckPacket, to: &peerAddr, len: peerLen)
+                    retryDeadline = Date().addingTimeInterval(Double(timeoutSec))
+                    continue
+                }
+                if pr < 0 {
+                    throw YuanFTPError.ioError("UDP 轮询错误：\(String(cString: strerror(errno)))")
+                }
                 var fromAddr = sockaddr_storage()
                 var fromLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
                 let n = recvBuf.withUnsafeMutableBytes { raw in
                     yuan_udp_recv(fd, raw.baseAddress, raw.count, &fromAddr, &fromLen)
                 }
                 if n < 0 {
-                    if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
-                        retries += 1
-                        if retries > maxRetries {
-                            throw YuanFTPError.timeout("TFTP 接收超时（重试 \(maxRetries) 次失败）")
-                        }
-                        try sendPacket(lastAckPacket, to: &peerAddr, len: peerLen)
+                    if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK {
                         continue
                     }
                     throw YuanFTPError.ioError("UDP 接收错误：\(String(cString: strerror(errno)))")
                 }
                 guard n >= 4 else { continue }
-                retries = 0
-
-                if !tidLatched {
-                    peerAddr = fromAddr
-                    peerLen = fromLen
-                    tidLatched = true
+                if tidLatched && !Self.sameEndpoint(fromAddr, peerAddr) {
+                    continue
                 }
 
                 let op = (UInt16(recvBuf[0]) << 8) | UInt16(recvBuf[1])
                 switch Opcode(rawValue: op) {
                 case .oack:
+                    if !allowOACK {
+                        if tidLatched && expectedBlock == 1 {
+                            try sendPacket(lastAckPacket, to: &peerAddr, len: peerLen)
+                        }
+                        continue
+                    }
+                    if !tidLatched {
+                        peerAddr = fromAddr
+                        peerLen = fromLen
+                        tidLatched = true
+                    }
+                    retries = 0
+                    allowOACK = false
                     let opts = Self.parseOptions(Array(recvBuf[2..<n]))
-                    if let bs = opts["blksize"].flatMap(Int.init), bs >= 8 && bs <= 65464 {
+                    if let bs = opts["blksize"].flatMap(Int.init), bs >= 8 && bs <= requestedBlockSize {
                         blockSize = bs
+                    } else {
+                        blockSize = 512
                     }
                     if let ts = opts["tsize"].flatMap(Int64.init), ts > 0 {
                         totalExpected = ts
@@ -191,11 +266,19 @@ public actor TFTPClientEngine: RemoteClient {
                     let ack0 = Self.buildAckPacket(block: 0)
                     lastAckPacket = ack0
                     try sendPacket(ack0, to: &peerAddr, len: peerLen)
+                    retryDeadline = Date().addingTimeInterval(Double(timeoutSec))
                     progress(0, totalExpected)
 
                 case .data:
                     let block = (UInt16(recvBuf[2]) << 8) | UInt16(recvBuf[3])
                     if block == expectedBlock {
+                        if !tidLatched {
+                            peerAddr = fromAddr
+                            peerLen = fromLen
+                            tidLatched = true
+                        }
+                        retries = 0
+                        allowOACK = false
                         let payload = Data(recvBuf[4..<n])
                         if !payload.isEmpty {
                             try handle.write(contentsOf: payload)
@@ -205,13 +288,16 @@ public actor TFTPClientEngine: RemoteClient {
                         lastAckPacket = ack
                         try sendPacket(ack, to: &peerAddr, len: peerLen)
                         expectedBlock &+= 1
+                        retryDeadline = Date().addingTimeInterval(Double(timeoutSec))
                         progress(received, totalExpected)
                         if payload.count < blockSize {
                             log(.received, "TFTP 下载完成：\(remoteFilename)（\(received) B）")
                             return received
                         }
-                    } else if block == expectedBlock &- 1 {
+                    } else if tidLatched && block == expectedBlock &- 1 {
+                        retries = 0
                         try sendPacket(lastAckPacket, to: &peerAddr, len: peerLen)
+                        retryDeadline = Date().addingTimeInterval(Double(timeoutSec))
                     }
 
                 case .error:
@@ -249,7 +335,8 @@ public actor TFTPClientEngine: RemoteClient {
         guard !remoteFilename.isEmpty else {
             throw YuanFTPError.invalidInput("请输入远端文件名")
         }
-        let attrs = try FileManager.default.attributesOfItem(atPath: localURL.path)
+        let resolvedLocalURL = localURL.resolvingSymlinksInPath()
+        let attrs = try FileManager.default.attributesOfItem(atPath: resolvedLocalURL.path)
         let totalSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
 
         let host = profile.host
@@ -275,15 +362,16 @@ public actor TFTPClientEngine: RemoteClient {
             }
             defer { Darwin.close(fd) }
 
-            var blockSize = max(512, min(65464, configuredBlockSize))
+            let requestedBlockSize = max(512, min(65464, configuredBlockSize))
+            var blockSize = 512
             let request = Self.buildRequestPacket(
                 opcode: .wrq,
                 filename: remoteFilename,
                 mode: mode,
-                options: blockSize > 512 ? [("blksize", "\(blockSize)"), ("tsize", "\(totalSize)"), ("timeout", "\(timeoutSec)")] : [("tsize", "\(totalSize)")]
+                options: requestedBlockSize > 512 ? [("blksize", "\(requestedBlockSize)"), ("tsize", "\(totalSize)"), ("timeout", "\(timeoutSec)")] : [("tsize", "\(totalSize)")]
             )
 
-            guard let handle = try? FileHandle(forReadingFrom: localURL) else {
+            guard let handle = try? FileHandle(forReadingFrom: resolvedLocalURL) else {
                 throw YuanFTPError.ioError("无法读取本地文件")
             }
             defer { try? handle.close() }
@@ -306,38 +394,69 @@ public actor TFTPClientEngine: RemoteClient {
                 }
             }
 
-            func waitAckOrOack(expectedBlock: UInt16, resendPacket: Data) throws -> (isOACK: Bool, options: [String: String]) {
+            func waitAckOrOack(expectedBlock: UInt16, allowOACK: Bool, resendPacket: Data) throws -> (isOACK: Bool, options: [String: String]) {
                 var retries = 0
+                var retryDeadline = Date().addingTimeInterval(Double(timeoutSec))
                 while true {
                     if flag.isCancelled { throw CancellationError() }
+                    let remMs = Int32(max(1, retryDeadline.timeIntervalSinceNow * 1000))
+                    if retryDeadline.timeIntervalSinceNow <= 0 {
+                        retries += 1
+                        if retries > 5 {
+                            throw YuanFTPError.timeout("TFTP 等待 ACK 超时")
+                        }
+                        try sendPacket(resendPacket, to: &peerAddr, len: peerLen)
+                        retryDeadline = Date().addingTimeInterval(Double(timeoutSec))
+                        continue
+                    }
+                    let pr = try Self.waitUDPReadable(fd: fd, timeoutMs: remMs, flag: flag)
+                    if pr == 0 {
+                        retries += 1
+                        if retries > 5 {
+                            throw YuanFTPError.timeout("TFTP 等待 ACK 超时")
+                        }
+                        try sendPacket(resendPacket, to: &peerAddr, len: peerLen)
+                        retryDeadline = Date().addingTimeInterval(Double(timeoutSec))
+                        continue
+                    }
+                    if pr < 0 {
+                        throw YuanFTPError.ioError("UDP 轮询失败")
+                    }
                     var fromAddr = sockaddr_storage()
                     var fromLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
                     let n = recvBuf.withUnsafeMutableBytes { raw in
                         yuan_udp_recv(fd, raw.baseAddress, raw.count, &fromAddr, &fromLen)
                     }
                     if n < 0 {
-                        if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
-                            retries += 1
-                            if retries > 5 {
-                                throw YuanFTPError.timeout("TFTP 等待 ACK 超时")
-                            }
-                            try sendPacket(resendPacket, to: &peerAddr, len: peerLen)
+                        if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK {
                             continue
                         }
                         throw YuanFTPError.ioError("UDP 接收失败")
                     }
                     guard n >= 4 else { continue }
-                    if !tidLatched {
-                        peerAddr = fromAddr
-                        peerLen = fromLen
-                        tidLatched = true
+                    if tidLatched && !Self.sameEndpoint(fromAddr, peerAddr) {
+                        continue
                     }
                     let op = (UInt16(recvBuf[0]) << 8) | UInt16(recvBuf[1])
-                    if op == Opcode.oack.rawValue && expectedBlock == 0 {
-                        return (true, Self.parseOptions(Array(recvBuf[2..<n])))
+                    if op == Opcode.oack.rawValue {
+                        if allowOACK {
+                            if !tidLatched {
+                                peerAddr = fromAddr
+                                peerLen = fromLen
+                                tidLatched = true
+                            }
+                            return (true, Self.parseOptions(Array(recvBuf[2..<n])))
+                        } else if tidLatched && expectedBlock == 1 {
+                            try sendPacket(resendPacket, to: &peerAddr, len: peerLen)
+                        }
                     } else if op == Opcode.ack.rawValue {
                         let b = (UInt16(recvBuf[2]) << 8) | UInt16(recvBuf[3])
                         if b == expectedBlock {
+                            if !tidLatched {
+                                peerAddr = fromAddr
+                                peerLen = fromLen
+                                tidLatched = true
+                            }
                             return (false, [:])
                         }
                     } else if op == Opcode.error.rawValue {
@@ -349,12 +468,14 @@ public actor TFTPClientEngine: RemoteClient {
                 }
             }
 
-            log(.sent, "TFTP WRQ \(remoteFilename) (\(totalSize) B, blksize=\(blockSize))")
+            log(.sent, "TFTP WRQ \(remoteFilename) (\(totalSize) B, blksize=\(requestedBlockSize))")
             try sendPacket(request, to: &peerAddr, len: peerLen)
-            let initResp = try waitAckOrOack(expectedBlock: 0, resendPacket: request)
+            let initResp = try waitAckOrOack(expectedBlock: 0, allowOACK: true, resendPacket: request)
             if initResp.isOACK {
-                if let bs = initResp.options["blksize"].flatMap(Int.init), bs >= 8 && bs <= 65464 {
+                if let bs = initResp.options["blksize"].flatMap(Int.init), bs >= 8 && bs <= requestedBlockSize {
                     blockSize = bs
+                } else {
+                    blockSize = 512
                 }
                 log(.received, "TFTP OACK (blksize=\(blockSize))")
             } else {
@@ -376,7 +497,7 @@ public actor TFTPClientEngine: RemoteClient {
                 pkt.append(chunk)
 
                 try sendPacket(pkt, to: &peerAddr, len: peerLen)
-                _ = try waitAckOrOack(expectedBlock: block, resendPacket: pkt)
+                _ = try waitAckOrOack(expectedBlock: block, allowOACK: false, resendPacket: pkt)
 
                 sentAcc += Int64(chunk.count)
                 progress(sentAcc, totalSize)
@@ -436,15 +557,13 @@ public actor TFTPClientEngine: RemoteClient {
         ])
     }
 
-    private static func parseOptions(_ bytes: [UInt8]) -> [String: String] {
+    static func parseOptions(_ bytes: [UInt8]) -> [String: String] {
         var strings: [String] = []
         var cur: [UInt8] = []
         for b in bytes {
             if b == 0 {
-                if !cur.isEmpty {
-                    strings.append(String(bytes: cur, encoding: .utf8) ?? "")
-                    cur.removeAll()
-                }
+                strings.append(String(bytes: cur, encoding: .utf8) ?? "")
+                cur.removeAll(keepingCapacity: true)
             } else {
                 cur.append(b)
             }
@@ -452,7 +571,10 @@ public actor TFTPClientEngine: RemoteClient {
         var dict: [String: String] = [:]
         var i = 0
         while i + 1 < strings.count {
-            dict[strings[i].lowercased()] = strings[i + 1]
+            let key = strings[i].lowercased()
+            if !key.isEmpty {
+                dict[key] = strings[i + 1]
+            }
             i += 2
         }
         return dict

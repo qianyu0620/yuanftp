@@ -1,7 +1,7 @@
 # YuanFTP 隐私政策 / Privacy Policy
 
 生效日期 / Effective Date: 2026-12-29  
-适用版本 / Applies to: YuanFTP 1.2.9 及后续官方版本  
+适用版本 / Applies to: YuanFTP 1.2.10 及后续官方版本  
 官方主页 / Official Homepage: https://www.qianyujinyuan.top/
 
 ---

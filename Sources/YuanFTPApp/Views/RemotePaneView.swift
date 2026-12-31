@@ -110,6 +110,7 @@ private struct SingleRemotePaneCard: View {
     @ObservedObject var vm: WorkspaceViewModel
     @ObservedObject var session: RemotePaneSession
     @ObservedObject var settings: AppSettings
+    @Environment(\.openWindow) private var openWindow
     let paneIndex: Int
     let isCompact: Bool
 
@@ -118,6 +119,7 @@ private struct SingleRemotePaneCard: View {
     @State private var cardWidthTier: PaneWidthTier = .wide
     @State private var isEditingPath = false
     @State private var showInlineFilter = false
+    @State private var showLoadingOverlay = false
     @FocusState private var isPathFieldFocused: Bool
     @FocusState private var isFilterFieldFocused: Bool
 
@@ -144,9 +146,31 @@ private struct SingleRemotePaneCard: View {
             guard session.isConnected else { return false }
             vm.selectRemotePane(session.id)
             DragPayloadHelper.loadLocalDropURLs(from: providers) { urls in
+                if session.activeProfile?.protocolType == .tftp && urls.count == 1 {
+                    var isDir: ObjCBool = false
+                    if FileManager.default.fileExists(atPath: urls[0].path, isDirectory: &isDir), !isDir.boolValue {
+                        Task { await session.tftpPush(localURL: urls[0]) }
+                        return
+                    }
+                }
                 session.enqueueUploads(urls: urls)
             }
             return true
+        }
+        .onChange(of: session.remotePath) { _, _ in
+            isEditingPath = false
+            showInlineFilter = false
+            showDiffPopover = false
+        }
+        .onChange(of: session.isConnected) { _, _ in
+            isEditingPath = false
+            showInlineFilter = false
+            showDiffPopover = false
+        }
+        .onChange(of: session.activeProfile?.id) { _, _ in
+            isEditingPath = false
+            showInlineFilter = false
+            showDiffPopover = false
         }
         .overlay {
             if isDropTargeted && session.isConnected {
@@ -217,6 +241,12 @@ private struct SingleRemotePaneCard: View {
                             session.remotePathInput = session.remotePath
                             isEditingPath = false
                         }
+                        .onChange(of: isPathFieldFocused) { oldFocused, newFocused in
+                            if oldFocused && !newFocused && isEditingPath {
+                                session.remotePathInput = session.remotePath
+                                isEditingPath = false
+                            }
+                        }
                     Button {
                         session.remotePathInput = session.remotePath
                         isEditingPath = false
@@ -246,6 +276,7 @@ private struct SingleRemotePaneCard: View {
                         helpText: settings.t("search.currentFolderHelp")
                     ) {
                         vm.selectRemotePane(session.id)
+                        isEditingPath = false
                         showInlineFilter = true
                         DispatchQueue.main.async { isFilterFieldFocused = true }
                     }
@@ -463,6 +494,17 @@ private struct SingleRemotePaneCard: View {
                 } label: {
                     Label(settings.t("remote.duplicatePane"), systemImage: "plus.square.on.square")
                 }
+                Button {
+                    openWindow(id: "workspace", value: WorkspaceLaunchRequest(connectProfileID: prof.id, initialPath: session.remotePath))
+                } label: {
+                    Label(settings.t("remote.openInNewWindow"), systemImage: "macwindow.on.rectangle")
+                }
+            }
+
+            Button {
+                openWindow(id: "workspace", value: WorkspaceLaunchRequest())
+            } label: {
+                Label(settings.t("window.newWindow"), systemImage: "macwindow.badge.plus")
             }
 
             if !vm.profiles.isEmpty {
@@ -808,7 +850,7 @@ private struct SingleRemotePaneCard: View {
                 .padding(.horizontal, narrowBanner ? 10 : 16)
                 .padding(.vertical, 6)
                 .background(Color.orange.opacity(0.11))
-            } else {
+            } else if !results.isEmpty {
                 HStack(spacing: 8) {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(.green)
@@ -845,7 +887,7 @@ private struct SingleRemotePaneCard: View {
 
     private var connectedBrowser: some View {
         VStack(spacing: 0) {
-            if session.isCheckingSubscriptions {
+            if session.isCheckingSubscriptions && session.isManualSubscriptionCheck {
                 subscriptionCheckingBanner
                 Divider()
             } else if session.showSubscriptionPushBanner && !session.changedSubscriptionResults.isEmpty {
@@ -864,15 +906,26 @@ private struct SingleRemotePaneCard: View {
             ZStack {
                 remoteFileTable
 
-                if session.isLoadingRemote {
+                if showLoadingOverlay {
                     ProgressView(settings.t("remote.loading"))
                         .padding(14)
                         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
                         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.18), lineWidth: 1))
-                } else if session.displayedRemoteItems.isEmpty {
-                    Text(session.showOnlyChanged ? settings.t("remote.emptyFiltered") : settings.t("remote.emptyDir"))
+                } else if !session.isLoadingRemote && session.displayedRemoteItems.isEmpty {
+                    let isFiltering = session.showOnlyChanged || !session.remoteSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    Text(isFiltering ? settings.t("remote.emptyFiltered") : settings.t("remote.emptyDir"))
                         .font(.callout)
                         .foregroundStyle(.secondary)
+                }
+            }
+            .task(id: session.isLoadingRemote) {
+                guard session.isLoadingRemote else {
+                    showLoadingOverlay = false
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(120))
+                if !Task.isCancelled && session.isLoadingRemote {
+                    showLoadingOverlay = true
                 }
             }
             .background(TableScrollerStabilizer())
@@ -883,11 +936,21 @@ private struct SingleRemotePaneCard: View {
         }
     }
 
+    private var remoteSelectionBinding: Binding<Set<RemoteItem.ID>> {
+        Binding(
+            get: { session.selectedRemoteIDs },
+            set: { newVal in
+                session.selectedRemoteIDs = newVal
+                vm.selectRemotePane(session.id)
+            }
+        )
+    }
+
     @ViewBuilder
     private var remoteFileTable: some View {
         let useCompactColumns = isCompact || cardWidthTier != .wide
         if useCompactColumns {
-            Table(of: RemoteItem.self, selection: $session.selectedRemoteIDs, sortOrder: remoteSortOrderBinding) {
+            Table(of: RemoteItem.self, selection: remoteSelectionBinding, sortOrder: remoteSortOrderBinding) {
                 TableColumn(settings.t("common.col.name"), value: \.name) { item in
                     remoteNameCell(item)
                 }
@@ -910,7 +973,7 @@ private struct SingleRemotePaneCard: View {
                 handleRemotePrimaryAction(ids: ids)
             }
         } else {
-            Table(of: RemoteItem.self, selection: $session.selectedRemoteIDs, sortOrder: remoteSortOrderBinding) {
+            Table(of: RemoteItem.self, selection: remoteSelectionBinding, sortOrder: remoteSortOrderBinding) {
                 TableColumn(settings.t("common.col.name"), value: \.name) { item in
                     remoteNameCell(item)
                 }
@@ -1033,6 +1096,13 @@ private struct SingleRemotePaneCard: View {
                 Button(settings.t("local.openFolder")) {
                     Task { await session.loadRemoteDirectory(path: item.path) }
                 }
+                if let prof = session.activeProfile {
+                    Button {
+                        vm.addRemotePane(connectProfile: prof, initialPath: item.path)
+                    } label: {
+                        Label(settings.t("remote.openFolderInNewPane"), systemImage: "rectangle.split.2x1")
+                    }
+                }
                 downloadMenuButtons(items: [item], label: settings.t("remote.downloadFolder"))
                 Button(settings.t("common.calcFolderSize")) {
                     session.calculateRemoteFolderSizes(items: [item])
@@ -1152,7 +1222,7 @@ private struct SingleRemotePaneCard: View {
                 let order: SortOrder = session.remoteSortAscending ? .forward : .reverse
                 switch session.remoteSortField {
                 case .defaultOrder: return []
-                case .name: return [KeyPathComparator(\.name, comparator: .localizedStandard, order: order)]
+                case .name: return [KeyPathComparator(\.name, order: order)]
                 case .size: return [KeyPathComparator(\.sortableSize, order: order)]
                 case .modified: return [KeyPathComparator(\.sortableModifiedTime, order: order)]
                 }
@@ -1293,7 +1363,7 @@ private struct SingleRemotePaneCard: View {
             }
             .controlSize(.mini)
             Button(settings.t("sub.recheckBtn")) {
-                session.checkSubscribedFolders(manual: false, autoOpenSheetOnChanges: false, isPeriodicWatch: false)
+                session.checkSubscribedFolders(manual: true, autoOpenSheetOnChanges: false)
             }
             .controlSize(.mini)
             Button {

@@ -31,6 +31,13 @@ cleanup() {
 trap cleanup EXIT
 
 echo "==> Preparing DMG staging directory..."
+shopt -s nullglob
+for vol in "/Volumes/YuanFTP ${VERSION}" /Volumes/YuanFTP*; do
+    if [ -d "$vol" ]; then
+        hdiutil detach "$vol" -quiet 2>/dev/null || hdiutil detach "$vol" -force -quiet 2>/dev/null || true
+    fi
+done
+shopt -u nullglob
 rm -rf "$STAGING_DIR" "$DMG_PATH" "$SHA_PATH"
 rm -f "$ROOT_DIR"/dist/YuanFTP-*-arm64.dmg "$ROOT_DIR"/dist/YuanFTP-*-arm64.dmg.sha256
 mkdir -p "$STAGING_DIR" "$ROOT_DIR/dist"

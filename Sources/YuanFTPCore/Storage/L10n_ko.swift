@@ -403,7 +403,11 @@ extension L10n {
         "remote.newPane.help": "나란히 원격 연결 창 추가",
         "remote.closePane": "이 연결 창 닫기",
         "remote.switchServer": "북마크 전환 또는 연결",
+        "sidebar.connectInCurrentPane": "현재 창에서 연결",
         "sidebar.openInNewPane": "오른쪽 새 창에서 연결",
+        "remote.openFolderInNewPane": "새 창에서 이 폴더 열기",
+        "remote.openInNewWindow": "현재 연결을 새 독립 창에서 열기",
+        "remote.sharedConnectionToast": "서버 동시 연결 제한으로 현재 연결을 공유하여 재사용합니다",
         "search.remoteInlineTitle": "원격 전체 검색",
         "search.localInlineTitle": "로컬 전체 검색",
         "search.closePane": "전체 검색 창 닫기",
@@ -490,6 +494,8 @@ extension L10n {
         "settings.section.localIndex": "로컬 파일 인덱스 및 캐시",
         "settings.autoBuildLocalIndex": "백그라운드에서 로컬 파일 인덱스 자동 생성 및 캐시",
         "settings.autoBuildLocalIndex.hint": "낮은 우선순위 병렬 getattrlistbulk 스캔, 제로카피 mmap 바이너리 캐시(local_index_v4.bin), 실시간 FSEvents 동기화로 UI 지연 없이 검색합니다.",
+        "settings.autoIndexOnConnect.hoverHelp": "기본값은 꺼짐입니다. 켜면 서버 연결 시 백그라운드에서 원격 디렉터리 목록을 읽어오며, 추가 연결 슬롯과 실행 메모리(RAM, 디렉터리 수에 비례)를 사용합니다. 동시 접속 제한 서버에서는 전면 작업을 우선합니다.",
+        "settings.autoBuildLocalIndex.hoverHelp": "기본값은 꺼짐입니다. 켜면 로컬 폴더 읽기 권한이 필요하며(macOS가 데스크탑, 문서, 다운로드 등의 접근 권한을 요청할 수 있음), 백그라운드 스캔 및 캐시 유지 중 실행 메모리(RAM)와 소량의 디스크 공간을 사용합니다.",
         "settings.localIndex.statusReady": "캐시됨 %d개 · %@ · 업데이트 %@",
         "settings.localIndex.statusBuilding": "백그라운드 인덱싱 중 · %d개 스캔 (%d%%)",
         "settings.localIndex.statusEmpty": "아직 로컬 인덱스 캐시가 없습니다",
@@ -530,6 +536,13 @@ extension L10n {
         "sub.errConnectLimited": "서버 동시 연결 제한으로 연결할 수 없습니다. 유휴 상태에서 단일 연결로 재시도합니다",
         "sub.rowScanningLive": "하위 폴더 재귀 확인 중(%d개 디렉터리 완료) · 현재: %@",
         "sub.rowQueuedWaiting": "대기 중(이전 구독 폴더 확인 완료 후 시작)",
-        "sub.bannerViewList": "목록 보기"
+        "sub.bannerViewList": "목록 보기",
+        "search.globalBadge": "전",
+        "drawer.collapse": "전송 패널 접기",
+        "common.copy": "복사",
+        "vm.retryRequiresOriginalServer": "다시 시도하기 전에 원래 서버에 먼저 연결하세요",
+        "preview.unsavedTitle": "저장되지 않은 변경 사항",
+        "preview.unsavedMessage": "닫으면 저장되지 않은 변경 사항이 삭제됩니다. 계속할까요?",
+        "preview.discard": "변경 사항 버리기"
     ]
 }

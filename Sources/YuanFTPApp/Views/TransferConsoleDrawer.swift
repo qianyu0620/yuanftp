@@ -82,7 +82,7 @@ struct TransferConsoleDrawer: View {
 
                 FinderNavIconButton(
                     systemImage: "chevron.down",
-                    helpText: settings.t("remote.diagCollapse")
+                    helpText: settings.t("drawer.collapse")
                 ) {
                     vm.showBottomDrawer = false
                 }
@@ -177,7 +177,7 @@ struct TransferConsoleDrawer: View {
                                     }
                                     .buttonStyle(.borderless)
                                     .persistentTooltip(settings.t("drawer.cancelTask"))
-                                } else if task.status == .failed {
+                                } else if task.status == .failed || task.status == .cancelled {
                                     Button(settings.t("common.retry")) { vm.retryTransfer(task) }
                                         .controlSize(.mini)
                                 } else if task.direction == .download && task.status == .completed {
@@ -206,7 +206,7 @@ struct TransferConsoleDrawer: View {
                             .padding(.horizontal, 16)
                             .padding(.vertical, 6)
                             .contextMenu {
-                                if task.status == .failed {
+                                if task.status == .failed || task.status == .cancelled {
                                     Button(settings.t("common.retry")) { vm.retryTransfer(task) }
                                 }
                                 if task.direction == .download && task.status == .completed {
@@ -261,7 +261,7 @@ struct TransferConsoleDrawer: View {
                                 .persistentTooltip(settings.t("common.delete"))
                             }
                             .contextMenu {
-                                Button(settings.t("remote.copyPath")) {
+                                Button(settings.t("common.copy")) {
                                     NSPasteboard.general.clearContents()
                                     NSPasteboard.general.setString(entry.message, forType: .string)
                                 }
@@ -275,7 +275,7 @@ struct TransferConsoleDrawer: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 8)
                 }
-                .onChange(of: vm.logs.count) { _, _ in
+                .onChange(of: vm.logs.last?.id) { _, _ in
                     if let last = vm.logs.last {
                         proxy.scrollTo(last.id, anchor: .bottom)
                     }

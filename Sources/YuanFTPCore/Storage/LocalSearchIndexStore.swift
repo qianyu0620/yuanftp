@@ -74,6 +74,10 @@ public struct LocalCrawlProgress: Sendable {
 
 /// Real-time macOS FSEvents watcher delivering coalesced filesystem change paths on a utility queue.
 public final class LocalFileSystemMonitor: @unchecked Sendable {
+    private final class WeakMonitorBox: @unchecked Sendable {
+        weak var monitor: LocalFileSystemMonitor?
+        init(_ monitor: LocalFileSystemMonitor) { self.monitor = monitor }
+    }
     private let queue = DispatchQueue(label: "com.yuanftp.fsevents", qos: .utility)
     private let lock = NSLock()
     private var streamRef: FSEventStreamRef?
@@ -104,16 +108,25 @@ public final class LocalFileSystemMonitor: @unchecked Sendable {
         }
         guard !uniqueRoots.isEmpty else { return }
 
+        let box = WeakMonitorBox(self)
         var ctx = FSEventStreamContext(
             version: 0,
-            info: Unmanaged.passUnretained(self).toOpaque(),
-            retain: nil,
-            release: nil,
+            info: Unmanaged.passRetained(box).toOpaque(),
+            retain: { ptr in
+                guard let ptr else { return nil }
+                _ = Unmanaged<WeakMonitorBox>.fromOpaque(ptr).retain()
+                return UnsafeRawPointer(ptr)
+            },
+            release: { ptr in
+                guard let ptr else { return }
+                Unmanaged<WeakMonitorBox>.fromOpaque(ptr).release()
+            },
             copyDescription: nil
         )
         let callback: FSEventStreamCallback = { _, info, numEvents, eventPaths, _, _ in
             guard let info else { return }
-            let monitor = Unmanaged<LocalFileSystemMonitor>.fromOpaque(info).takeUnretainedValue()
+            let box = Unmanaged<WeakMonitorBox>.fromOpaque(info).takeUnretainedValue()
+            guard let monitor = box.monitor else { return }
             let cfPaths = Unmanaged<CFArray>.fromOpaque(eventPaths).takeUnretainedValue() as? [String] ?? []
             let count = min(numEvents, cfPaths.count)
             guard count > 0 else { return }
@@ -133,7 +146,12 @@ public final class LocalFileSystemMonitor: @unchecked Sendable {
             FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
             0.35,
             flags
-        ) else { return }
+        ) else {
+            Unmanaged<WeakMonitorBox>.fromOpaque(ctx.info!).release()
+            return
+        }
+        // Balance the initial passRetained; FSEventStream retains via ctx.retain.
+        Unmanaged<WeakMonitorBox>.fromOpaque(ctx.info!).release()
 
         FSEventStreamSetDispatchQueue(stream, queue)
         if FSEventStreamStart(stream) {
@@ -290,6 +308,7 @@ private final class YFL4Snapshot: @unchecked Sendable {
 
     @inline(__always)
     func entryName(for e: YFL4Entry) -> String {
+        guard UInt64(e.nameOff) + UInt64(e.nameLen) <= header.nameArenaLen else { return "" }
         let buf = UnsafeBufferPointer(start: rawPointer.advanced(by: Int(header.nameArenaOff) + Int(e.nameOff)), count: Int(e.nameLen))
         return String(decoding: buf, as: UTF8.self)
     }
@@ -345,6 +364,7 @@ private final class YFL4Snapshot: @unchecked Sendable {
         for idx in indices {
             let e = entry(at: idx)
             if Int(e.nameLen) != nLen { continue }
+            guard UInt64(e.nameOff) + UInt64(e.nameLen) <= header.nameArenaLen else { continue }
             let start = rawPointer.advanced(by: Int(header.nameArenaOff) + Int(e.nameOff))
             if needle.withUnsafeBytes({ memcmp(start, $0.baseAddress, nLen) == 0 }) {
                 return true
@@ -463,11 +483,75 @@ public final class LocalSearchIndexStore: @unchecked Sendable {
     private var lastShowHiddenFlag: Bool = false
     private var updatedAtValue: TimeInterval = 0
     private var isDirty: Bool = false
+    private var mutationGeneration: UInt64 = 0
     private var hasLoadedFromDisk: Bool = false
     private var pendingSaveWorkItem: DispatchWorkItem?
+    private var isActiveNonStagingCrawl: Bool = false
+    private var crawlTouchedPaths: Set<String> = []
 
     public init(storageURL: URL? = nil) {
         self.storageURL = storageURL
+        if storageURL != nil {
+            ioQueue.async { [weak self] in
+                self?.cleanupOrphanTempFiles(minAgeSeconds: 120)
+            }
+        }
+    }
+
+    /// Removes stale `.tmp.*` temp files left behind by interrupted index writes.
+    public func cleanupOrphanTempFiles(minAgeSeconds: TimeInterval = 120) {
+        guard let url = storageURL else { return }
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        let prefix = url.lastPathComponent + ".tmp."
+        guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { return }
+        let now = Date()
+        for name in names where name.hasPrefix(prefix) {
+            let candidate = dir.appendingPathComponent(name)
+            if minAgeSeconds > 0,
+               let attrs = try? fm.attributesOfItem(atPath: candidate.path),
+               let mdate = attrs[.modificationDate] as? Date,
+               now.timeIntervalSince(mdate) < minAgeSeconds {
+                continue
+            }
+            try? fm.removeItem(at: candidate)
+        }
+    }
+
+    /// Reads the 80-byte YFL4 header directly via `pread` without mapping the full index into RAM.
+    public func peekDiskHeaderMetadata() -> (entryCount: Int, updatedAt: Date?, isCompleted: Bool, showHidden: Bool)? {
+        lock.lock()
+        let memCount = effectiveEntryCountLocked()
+        let hasMem = (baseSnapshot != nil || memCount > 0)
+        let memUpdated = updatedAtValue
+        let memCompleted = isCompletedFlag
+        let memHidden = lastShowHiddenFlag
+        let url = storageURL
+        lock.unlock()
+
+        if hasMem {
+            return (memCount, memUpdated > 0 ? Date(timeIntervalSince1970: memUpdated) : nil, memCompleted, memHidden)
+        }
+        guard let url else { return nil }
+        let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, st.st_size >= Int64(MemoryLayout<YFL4Header>.stride) else { return nil }
+        var hdr = YFL4Header()
+        let readBytes = withUnsafeMutableBytes(of: &hdr) { raw -> ssize_t in
+            guard let base = raw.baseAddress else { return -1 }
+            return pread(fd, base, MemoryLayout<YFL4Header>.stride, 0)
+        }
+        guard readBytes == MemoryLayout<YFL4Header>.stride,
+              hdr.magic == YFL4_MAGIC,
+              hdr.version == YFL4_VERSION else {
+            return nil
+        }
+        let updated = hdr.lastUpdatedAt > 0 ? Date(timeIntervalSince1970: hdr.lastUpdatedAt) : nil
+        let completed = (hdr.flags & UInt32(YFL4_HDR_FLAG_COMPLETED)) != 0
+        let showHidden = (hdr.flags & UInt32(YFL4_HDR_FLAG_SHOW_HIDDEN)) != 0
+        return (Int(hdr.entryCount), updated, completed, showHidden)
     }
 
     public var isCompleted: Bool {
@@ -526,6 +610,7 @@ public final class LocalSearchIndexStore: @unchecked Sendable {
         isCompletedFlag = false
         updatedAtValue = 0
         isDirty = false
+        mutationGeneration &+= 1
         pendingSaveWorkItem?.cancel()
         pendingSaveWorkItem = nil
         let url = storageURL
@@ -537,6 +622,7 @@ public final class LocalSearchIndexStore: @unchecked Sendable {
                 let dir = url.deletingLastPathComponent()
                 try? FileManager.default.removeItem(at: dir.appendingPathComponent("local_index_v3.bin"))
                 try? FileManager.default.removeItem(at: dir.appendingPathComponent("local_index_v2.bin"))
+                self.cleanupOrphanTempFiles(minAgeSeconds: 0)
             }
         }
         postDidChange()
@@ -626,6 +712,7 @@ public final class LocalSearchIndexStore: @unchecked Sendable {
         let completed = isCompletedFlag
         let updatedAt = updatedAtValue > 0 ? updatedAtValue : Date().timeIntervalSince1970
         let dirty = isDirty
+        let gen = mutationGeneration
         lock.unlock()
 
         if !dirty && overlay.isEmpty && !forceWrite && FileManager.default.fileExists(atPath: url.path) {
@@ -655,32 +742,46 @@ public final class LocalSearchIndexStore: @unchecked Sendable {
 
         if writeOK {
             if let mmapped = YFL4Snapshot.openMmap(url: url) {
+                var shouldReschedule = false
                 lock.lock()
-                // Only clear delta if no newer edits raced while we were compacting/writing.
-                if delta.netCountDelta == overlay.netCountDelta &&
-                    delta.addedByDir.count == overlay.addedByDir.count &&
-                    delta.removedPaths.count == overlay.removedPaths.count &&
-                    delta.replacedDirs.count == overlay.replacedDirs.count {
+                if mutationGeneration == gen {
                     baseSnapshot = mmapped
                     delta = DeltaOverlay()
                     isDirty = false
-                } else {
+                } else if baseSnapshot != nil || !delta.isEmpty {
                     isDirty = true
+                    shouldReschedule = true
                 }
                 lock.unlock()
+                if shouldReschedule {
+                    saveToDiskAsync(debouncedSeconds: 2.0)
+                }
                 postDidChange()
             } else {
                 lock.lock()
-                isDirty = false
+                if mutationGeneration == gen {
+                    isDirty = false
+                }
                 lock.unlock()
             }
         }
     }
 
+    /// Normalizes a path by resolving symlinks only on the parent directory (never resolving the leaf symlink itself).
+    private static func normalizePathPreservingLeafSymlink(_ rawPath: String) -> String {
+        let std = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+        let norm = normalizePath(std)
+        guard norm != "/" else { return "/" }
+        let (parent, name) = splitParentAndName(norm)
+        guard !name.isEmpty else { return norm }
+        let resolvedParent = canonicalRootPath(parent)
+        return (resolvedParent == "/") ? "/\(name)" : "\(resolvedParent)/\(name)"
+    }
+
     // MARK: - O(1) Delta Overlay Mutations (Zero Full-Array Scans)
 
     public func upsertPath(_ rawPath: String, isDirectory: Bool) {
-        let normPath = Self.canonicalRootPath(rawPath)
+        let normPath = Self.normalizePathPreservingLeafSymlink(rawPath)
         guard normPath != "/" else { return }
         let (parentPath, name) = Self.splitParentAndName(normPath)
         guard !name.isEmpty else { return }
@@ -689,16 +790,59 @@ public final class LocalSearchIndexStore: @unchecked Sendable {
         lock.lock()
         let base = baseSnapshot
         var changed = false
+        if isActiveNonStagingCrawl {
+            crawlTouchedPaths.insert(normPath)
+        }
+        let maskedByRemovedPrefix = delta.removedDirPrefixes.contains {
+            normPath == $0 || normPath.hasPrefix($0 + "/")
+        }
         let wasRemoved = delta.removedPaths.remove(normPath) != nil
         if var existing = delta.addedByDir[parentPath]?[name] {
             if existing.isDirectory != isDirectory {
+                if existing.isDirectory && !isDirectory {
+                    let pfx = normPath + "/"
+                    for dirKey in Array(delta.addedByDir.keys) where dirKey == normPath || dirKey.hasPrefix(pfx) {
+                        if let sub = delta.addedByDir.removeValue(forKey: dirKey) {
+                            delta.netCountDelta -= sub.count
+                        }
+                    }
+                    if let base, base.hasSubdirPrefix(normPath) {
+                        delta.removedDirPrefixes.insert(normPath)
+                    }
+                }
                 existing.isDirectory = isDirectory
                 delta.addedByDir[parentPath]?[name] = existing
                 changed = true
             }
         } else {
-            let existsInBase = (!delta.replacedDirs.contains(parentPath)) && (base?.contains(parentDir: parentPath, name: name) ?? false)
+            let baseEntriesInDir = (!maskedByRemovedPrefix && !delta.replacedDirs.contains(parentPath)) ? base?.directEntries(inDir: parentPath) : nil
+            let baseInfo = baseEntriesInDir?[name]
+            let existsInBase = (baseInfo != nil)
             if wasRemoved {
+                if let baseInfo, baseInfo.isDirectory == isDirectory {
+                    // Cleanly restored the existing base entry — do NOT also add to addedByDir.
+                    delta.netCountDelta += 1
+                    changed = true
+                } else {
+                    if existsInBase {
+                        // Metadata changed from base; keep base entry suppressed while adding updated entry.
+                        delta.removedPaths.insert(normPath)
+                        if baseInfo?.isDirectory == true && !isDirectory {
+                            delta.removedDirPrefixes.insert(normPath)
+                        }
+                    }
+                    delta.addedByDir[parentPath, default: [:]][name] = DeltaEntry(isDirectory: isDirectory, isHidden: isHidden)
+                    delta.netCountDelta += 1
+                    changed = true
+                }
+            } else if let baseInfo, baseInfo.isDirectory != isDirectory {
+                // Coalesced file <-> directory replacement over an existing base entry.
+                if delta.removedPaths.insert(normPath).inserted {
+                    delta.netCountDelta -= 1
+                }
+                if baseInfo.isDirectory && !isDirectory {
+                    delta.removedDirPrefixes.insert(normPath)
+                }
                 delta.addedByDir[parentPath, default: [:]][name] = DeltaEntry(isDirectory: isDirectory, isHidden: isHidden)
                 delta.netCountDelta += 1
                 changed = true
@@ -711,18 +855,22 @@ public final class LocalSearchIndexStore: @unchecked Sendable {
         if changed {
             updatedAtValue = Date().timeIntervalSince1970
             isDirty = true
+            mutationGeneration &+= 1
         }
         lock.unlock()
     }
 
     public func removePath(_ rawPath: String) {
-        let normPath = Self.normalizePath(URL(fileURLWithPath: rawPath).standardizedFileURL.path)
+        let normPath = Self.normalizePathPreservingLeafSymlink(rawPath)
         guard normPath != "/" else { return }
         let (parentPath, name) = Self.splitParentAndName(normPath)
         guard !name.isEmpty else { return }
 
         lock.lock()
         var changed = false
+        if isActiveNonStagingCrawl {
+            crawlTouchedPaths.insert(normPath)
+        }
         if let removed = delta.addedByDir[parentPath]?.removeValue(forKey: name) {
             if delta.addedByDir[parentPath]?.isEmpty == true {
                 delta.addedByDir.removeValue(forKey: parentPath)
@@ -752,6 +900,7 @@ public final class LocalSearchIndexStore: @unchecked Sendable {
         if changed {
             updatedAtValue = Date().timeIntervalSince1970
             isDirty = true
+            mutationGeneration &+= 1
         }
         lock.unlock()
     }
@@ -759,7 +908,7 @@ public final class LocalSearchIndexStore: @unchecked Sendable {
     /// Reconciles a single directory against disk in O(entries_in_dir) using POSIX `opendir`/`readdir`.
     @discardableResult
     public func reconcileDirectory(_ rawDirPath: String, showHidden: Bool) -> Bool {
-        let normDir = Self.normalizePath(URL(fileURLWithPath: rawDirPath).standardizedFileURL.path)
+        let normDir = Self.normalizePathPreservingLeafSymlink(rawDirPath)
         guard normDir != "/" else { return false }
         if !showHidden && Self.isHiddenPath(normDir) { return false }
 
@@ -798,13 +947,19 @@ public final class LocalSearchIndexStore: @unchecked Sendable {
         }
 
         lock.lock()
+        if isActiveNonStagingCrawl {
+            crawlTouchedPaths.insert(normDir)
+        }
         let base = baseSnapshot
+        let maskedByRemovedPrefix = delta.removedDirPrefixes.contains {
+            normDir == $0 || normDir.hasPrefix($0 + "/")
+        }
         var currentEntries: [String: DeltaEntry] = [:]
         var baseCountInDir = 0
         if delta.replacedDirs.contains(normDir) {
             currentEntries = delta.addedByDir[normDir] ?? [:]
         } else {
-            if let base {
+            if let base, !maskedByRemovedPrefix {
                 let rawBase = base.directEntries(inDir: normDir)
                 baseCountInDir = rawBase.count
                 for (name, info) in rawBase {
@@ -822,7 +977,7 @@ public final class LocalSearchIndexStore: @unchecked Sendable {
             }
         }
 
-        if currentEntries == freshEntries {
+        if currentEntries == freshEntries && !maskedByRemovedPrefix {
             lock.unlock()
             return false
         }
@@ -839,6 +994,14 @@ public final class LocalSearchIndexStore: @unchecked Sendable {
             }
         }
 
+        // Clear any removedDirPrefixes covering this recreated directory so fresh entries are visible again.
+        if maskedByRemovedPrefix {
+            let subPfx = normDir + "/"
+            for oldPfx in Array(delta.removedDirPrefixes) where oldPfx == normDir || oldPfx.hasPrefix(subPfx) {
+                delta.removedDirPrefixes.remove(oldPfx)
+            }
+        }
+
         // Update netCountDelta cleanly when transitioning this dir to replacedDirs.
         if delta.replacedDirs.contains(normDir) {
             let prev = delta.addedByDir[normDir]?.count ?? 0
@@ -846,17 +1009,19 @@ public final class LocalSearchIndexStore: @unchecked Sendable {
         } else {
             // Remove any prior per-file removedPaths for this directory since replacedDirs supersedes them.
             let pfx = normDir + "/"
+            var removedInDir = 0
             for rp in Array(delta.removedPaths) {
                 if rp.hasPrefix(pfx) {
                     let rest = rp.dropFirst(pfx.count)
                     if !rest.contains("/") {
                         delta.removedPaths.remove(rp)
+                        removedInDir += 1
                     }
                 }
             }
             let prevAdded = delta.addedByDir[normDir]?.count ?? 0
-            // Net change replaces (baseCountInDir + prevAdded) entries with freshEntries.count.
-            delta.netCountDelta += (freshEntries.count - (baseCountInDir + prevAdded))
+            // Subtract removedInDir because removePath already decremented netCountDelta for those entries.
+            delta.netCountDelta += (freshEntries.count - (baseCountInDir - removedInDir + prevAdded))
             delta.replacedDirs.insert(normDir)
         }
 
@@ -867,6 +1032,7 @@ public final class LocalSearchIndexStore: @unchecked Sendable {
         }
         updatedAtValue = Date().timeIntervalSince1970
         isDirty = true
+        mutationGeneration &+= 1
         lock.unlock()
 
         saveToDiskAsync(debouncedSeconds: 20.0)
@@ -882,7 +1048,7 @@ public final class LocalSearchIndexStore: @unchecked Sendable {
         var uniqueNorm = Set<String>()
 
         for raw in paths {
-            let norm = Self.normalizePath(URL(fileURLWithPath: raw).standardizedFileURL.path)
+            let norm = Self.normalizePathPreservingLeafSymlink(raw)
             if norm == "/" { continue }
             uniqueNorm.insert(norm)
         }
@@ -902,6 +1068,9 @@ public final class LocalSearchIndexStore: @unchecked Sendable {
             if isDir {
                 let (_, name) = Self.splitParentAndName(norm)
                 if Self.globalSkipDirNames.contains(name) { continue }
+                let before = entryCount
+                upsertPath(norm, isDirectory: true)
+                if entryCount != before { didChange = true }
                 dirsToReconcile.insert(norm)
             } else {
                 let before = entryCount
@@ -910,9 +1079,26 @@ public final class LocalSearchIndexStore: @unchecked Sendable {
             }
         }
 
-        for dir in dirsToReconcile.prefix(32) {
+        let dirArray = Array(dirsToReconcile)
+        for dir in dirArray.prefix(128) {
             if reconcileDirectory(dir, showHidden: showHidden) {
                 didChange = true
+            }
+        }
+        if dirArray.count > 128 {
+            let overflow = Array(dirArray.dropFirst(128))
+            ioQueue.async { [weak self] in
+                guard let self else { return }
+                var overflowChanged = false
+                for dir in overflow {
+                    if self.reconcileDirectory(dir, showHidden: showHidden) {
+                        overflowChanged = true
+                    }
+                }
+                if overflowChanged {
+                    self.saveToDiskAsync(debouncedSeconds: 10.0)
+                    self.postDidChange()
+                }
             }
         }
 
@@ -959,6 +1145,7 @@ public final class LocalSearchIndexStore: @unchecked Sendable {
             delta = DeltaOverlay()
             updatedAtValue = Date().timeIntervalSince1970
             isDirty = true
+            mutationGeneration &+= 1
             lock.unlock()
         }
     }
@@ -1002,19 +1189,22 @@ public final class LocalSearchIndexStore: @unchecked Sendable {
             phase2Roots = Self.defaultWholeMacRoots(fm: fm)
         }
 
-        // Deduplicate & skip roots already completed when resuming.
+        // Deduplicate & skip roots already completed when resuming with matching showHidden flag.
         lock.lock()
-        let prevCompletedRoots = useStaging ? Set<String>() : completedRoots
-        let prevSnapshot = useStaging ? nil : baseSnapshot
         let prevShowHidden = lastShowHiddenFlag
+        let canResumePrevious = !useStaging && resume && (prevShowHidden == showHidden)
+        let prevCompletedRoots = canResumePrevious ? completedRoots : Set<String>()
+        let prevSnapshot = canResumePrevious ? baseSnapshot : nil
         if !useStaging {
             lastShowHiddenFlag = showHidden
             isCompletedFlag = false
+            isActiveNonStagingCrawl = true
+            crawlTouchedPaths.removeAll()
         }
         lock.unlock()
 
         var existingSnaps: [YFL4Snapshot] = []
-        if let prevSnapshot, resume, prevShowHidden == showHidden {
+        if let prevSnapshot {
             existingSnaps.append(prevSnapshot)
         }
         var crawledSnaps: [YFL4Snapshot] = existingSnaps
@@ -1080,20 +1270,22 @@ public final class LocalSearchIndexStore: @unchecked Sendable {
             let exC = finishedExcluded.map { strdup($0) }
             defer { exC.forEach { if let p = $0 { free(p) } } }
 
-            let rc: Int32 = exC.withUnsafeBufferPointer { exBuf in
-                let constPtr = exBuf.baseAddress.map { UnsafePointer<UnsafePointer<CChar>?>(OpaquePointer($0)) }
-                return root.withCString { cRoot in
-                    yuan_yfl4_crawl_root(
-                        cRoot,
-                        showHidden ? 1 : 0,
-                        0, // auto CPU workers (min(6, max(2, cores)))
-                        constPtr,
-                        exBuf.count,
-                        cancelCFn,
-                        progressCFn,
-                        boxPtr,
-                        &rawBuf
-                    )
+            let rc: Int32 = withExtendedLifetime(box) {
+                exC.withUnsafeBufferPointer { exBuf in
+                    let constPtr = exBuf.baseAddress.map { UnsafePointer<UnsafePointer<CChar>?>(OpaquePointer($0)) }
+                    return root.withCString { cRoot in
+                        yuan_yfl4_crawl_root(
+                            cRoot,
+                            showHidden ? 1 : 0,
+                            0, // auto CPU workers (min(6, max(2, cores)))
+                            constPtr,
+                            exBuf.count,
+                            cancelCFn,
+                            progressCFn,
+                            boxPtr,
+                            &rawBuf
+                        )
+                    }
                 }
             }
 
@@ -1148,7 +1340,11 @@ public final class LocalSearchIndexStore: @unchecked Sendable {
         let now = Date().timeIntervalSince1970
         let finalSnap: YFL4Snapshot?
         if crawledSnaps.count == 1 {
-            finalSnap = crawledSnaps[0]
+            if crawledSnaps[0].isCompleted == completed {
+                finalSnap = crawledSnaps[0]
+            } else {
+                finalSnap = Self.mergeSnapshots(crawledSnaps, showHidden: showHidden, isCompleted: completed, updatedAt: now)
+            }
         } else if crawledSnaps.count > 1 {
             finalSnap = Self.mergeSnapshots(crawledSnaps, showHidden: showHidden, isCompleted: completed, updatedAt: now)
         } else {
@@ -1156,6 +1352,7 @@ public final class LocalSearchIndexStore: @unchecked Sendable {
         }
 
         let finalCount: Int
+        var pathsToReplay: [String] = []
         if useStaging {
             if completed, let finalSnap {
                 lock.lock()
@@ -1166,6 +1363,7 @@ public final class LocalSearchIndexStore: @unchecked Sendable {
                 isCompletedFlag = true
                 updatedAtValue = now
                 isDirty = true
+                mutationGeneration &+= 1
                 finalCount = effectiveEntryCountLocked()
                 lock.unlock()
                 saveToDiskAsync(debouncedSeconds: 0.4)
@@ -1176,6 +1374,9 @@ public final class LocalSearchIndexStore: @unchecked Sendable {
             }
         } else {
             lock.lock()
+            isActiveNonStagingCrawl = false
+            pathsToReplay = Array(crawlTouchedPaths)
+            crawlTouchedPaths.removeAll()
             if let finalSnap {
                 baseSnapshot = finalSnap
                 delta = DeltaOverlay()
@@ -1185,8 +1386,12 @@ public final class LocalSearchIndexStore: @unchecked Sendable {
             isCompletedFlag = completed
             updatedAtValue = now
             isDirty = (finalSnap != nil)
+            mutationGeneration &+= 1
             finalCount = effectiveEntryCountLocked()
             lock.unlock()
+            if !pathsToReplay.isEmpty {
+                _ = applyFilesystemChanges(paths: pathsToReplay, showHidden: showHidden)
+            }
             if finalCount > 0 {
                 saveToDiskAsync(debouncedSeconds: 0.4)
             }
@@ -1340,7 +1545,13 @@ public final class LocalSearchIndexStore: @unchecked Sendable {
                 if overlay.isRemoved(fullPath: fullPath, parentPath: parentPath) { continue }
                 let isDir = (e.flags & UInt8(YFL4_FLAG_IS_DIR)) != 0
                 let inPref = isInPreferred(fullPath)
-                let finalScore = FuzzyMatcher.score(prepared: preparedQuery, name: name, path: fullPath) ?? Int(h.score)
+                let finalScore: Int
+                if tokens.count > 8 {
+                    guard let verifiedScore = FuzzyMatcher.score(prepared: preparedQuery, name: name, path: fullPath) else { continue }
+                    finalScore = verifiedScore
+                } else {
+                    finalScore = FuzzyMatcher.score(prepared: preparedQuery, name: name, path: fullPath) ?? Int(h.score)
+                }
                 mergedByPath[fullPath] = LocalSearchHit(
                     path: fullPath,
                     name: name,

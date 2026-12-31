@@ -3,6 +3,7 @@ import Foundation
 /// Persists transfer queue history and communication logs locally under
 /// `~/Library/Application Support/YuanFTP/` so history survives restarts until manually cleared.
 public final class TransferHistoryStore: @unchecked Sendable {
+    public static let shared = TransferHistoryStore()
     public static let maxTransfers = 500
     public static let maxLogs = 1500
 

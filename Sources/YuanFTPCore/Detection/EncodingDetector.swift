@@ -27,29 +27,10 @@ public enum EncodingDetector {
 
         // Strict UTF-8 validation: must decode cleanly with zero replacement chars and valid CJK/multibyte structure.
         // Guard against short GBK/GB18030 strings (e.g. "欧露" = C5 B7 C2 B6 -> "ŷ¶", "郑炉" = D6 A3 C2 AF -> "֣¯")
-        // that accidentally form valid 2-byte UTF-8 symbol/combining sequences with zero 3/4-byte scalars.
+        // that accidentally form valid 2-byte UTF-8 symbol/combining sequences with zero 3/4-byte scalars,
+        // without misclassifying genuine UTF-8 symbols ("©", "×", "±") or coherent Cyrillic/Greek words.
         if isValidStrictUTF8(bytes) {
-            let isLikelyTwoByteGBKCollision: Bool
-            if let utf8 = String(data: bytes, encoding: .utf8) {
-                var hasThreeOrFourByte = false
-                var hasSuspiciousTwoByte = false
-                for scalar in utf8.unicodeScalars {
-                    let v = scalar.value
-                    if v >= 0x0800 {
-                        hasThreeOrFourByte = true
-                        break
-                    }
-                    if (0x0080...0x00BF).contains(v) ||
-                        v == 0x00D7 || v == 0x00F7 ||
-                        (0x02B0...0x07FF).contains(v) {
-                        hasSuspiciousTwoByte = true
-                    }
-                }
-                isLikelyTwoByteGBKCollision = !hasThreeOrFourByte && hasSuspiciousTwoByte && scoreGB18030(bytes) >= 0.80
-            } else {
-                isLikelyTwoByteGBKCollision = false
-            }
-
+            let isLikelyTwoByteGBKCollision = Self.looksLikeTwoByteGBKCollisionInUTF8(bytes) && scoreGB18030(bytes) >= 0.80
             if !isLikelyTwoByteGBKCollision {
                 return EncodingDetectionResult(
                     encoding: .utf8,
@@ -79,6 +60,97 @@ public enum EncodingDetector {
         }
 
         return EncodingDetectionResult(encoding: .windows1252, isTentativeASCII: false, confidence: 0.4)
+    }
+
+    /// Detects whether a strictly valid UTF-8 byte sequence is actually a short 2-byte GBK collision
+    /// (e.g. "欧露" = C5 B7 C2 B6 -> "ŷ¶", "郑炉" = D6 A3 C2 AF -> "֣¯") rather than legitimate UTF-8
+    /// symbols ("©2026", "1920×1080", "±0.5mm") or coherent same-script words ("Привет", "Αθήνα", "résumé").
+    private static func looksLikeTwoByteGBKCollisionInUTF8(_ bytes: Data) -> Bool {
+        guard let utf8 = String(data: bytes, encoding: .utf8) else { return false }
+        var prevScalar: Unicode.Scalar? = nil
+        var runScript: UInt8 = 0 // 0=none, 1=latin, 2=greek, 3=cyrillic, 4=hebrew, 5=arabic, 6=other/symbol
+        var runLength = 0
+        var runHasMixedScriptOrSymbol = false
+        var runHasSuspicious = false
+
+        func classify(_ s: Unicode.Scalar) -> (script: UInt8, suspicious: Bool, isCombining: Bool) {
+            let v = s.value
+            let cat = s.properties.generalCategory
+            if cat == .nonspacingMark || cat == .spacingMark || cat == .enclosingMark {
+                return (6, true, true)
+            }
+            if (0x0080...0x009F).contains(v) {
+                return (6, true, false)
+            }
+            if (0x00C0...0x024F).contains(v) && v != 0x00D7 && v != 0x00F7 {
+                return (1, false, false)
+            }
+            if (0x0370...0x03FF).contains(v) {
+                return (2, true, false)
+            }
+            if (0x0400...0x052F).contains(v) {
+                return (3, true, false)
+            }
+            if (0x05D0...0x05EA).contains(v) {
+                return (4, true, false)
+            }
+            if (0x0600...0x06FF).contains(v) {
+                return (5, true, false)
+            }
+            if (0x0080...0x00BF).contains(v) || v == 0x00D7 || v == 0x00F7 || (0x02B0...0x07FF).contains(v) {
+                return (6, true, false)
+            }
+            return (0, false, false)
+        }
+
+        for scalar in utf8.unicodeScalars {
+            let v = scalar.value
+            if v >= 0x0800 {
+                return false
+            }
+            if v < 0x80 {
+                if runLength >= 2 && runHasSuspicious && runHasMixedScriptOrSymbol {
+                    return true
+                }
+                runScript = 0
+                runLength = 0
+                runHasMixedScriptOrSymbol = false
+                runHasSuspicious = false
+                prevScalar = scalar
+                continue
+            }
+            if (0x0080...0x009F).contains(v) {
+                return true
+            }
+            let info = classify(scalar)
+            if info.isCombining {
+                guard let prev = prevScalar, prev.properties.isAlphabetic else {
+                    return true
+                }
+                let pv = prev.value
+                if (0x0591...0x05C7).contains(v) {
+                    // Hebrew combining mark must follow a Hebrew letter
+                    if !(0x05D0...0x05F4).contains(pv) { return true }
+                } else if (0x0610...0x065F).contains(v) {
+                    // Arabic combining mark must follow an Arabic letter
+                    if !(0x0600...0x06FF).contains(pv) { return true }
+                }
+            }
+            if runLength == 0 {
+                runScript = info.script
+                runLength = 1
+                runHasMixedScriptOrSymbol = (info.script == 6)
+                runHasSuspicious = info.suspicious
+            } else {
+                runLength += 1
+                if info.suspicious { runHasSuspicious = true }
+                if info.script != runScript || info.script == 6 {
+                    runHasMixedScriptOrSymbol = true
+                }
+            }
+            prevScalar = scalar
+        }
+        return runLength >= 2 && runHasSuspicious && runHasMixedScriptOrSymbol
     }
 
     /// Decodes raw bytes using the selected encoding option, falling back gracefully.

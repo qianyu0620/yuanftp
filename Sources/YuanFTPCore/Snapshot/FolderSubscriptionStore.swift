@@ -80,6 +80,7 @@ public struct SubscribedFolderCheckResult: Identifiable, Sendable {
     public var scannedFileCount: Int
     public var failedPaths: [String]
     public var isTruncated: Bool
+    public var isAcknowledged: Bool
 
     public init(
         subscription: SubscribedFolder,
@@ -91,7 +92,8 @@ public struct SubscribedFolderCheckResult: Identifiable, Sendable {
         scannedDirectoryCount: Int? = nil,
         scannedFileCount: Int? = nil,
         failedPaths: [String] = [],
-        isTruncated: Bool = false
+        isTruncated: Bool = false,
+        isAcknowledged: Bool = false
     ) {
         self.subscription = subscription
         self.checkedAt = checkedAt
@@ -109,6 +111,7 @@ public struct SubscribedFolderCheckResult: Identifiable, Sendable {
         }
         self.failedPaths = failedPaths
         self.isTruncated = isTruncated
+        self.isAcknowledged = isAcknowledged
     }
 
     public var changedFiles: [RemoteItem] {
@@ -149,7 +152,7 @@ public struct SubscribedFolderCheckResult: Identifiable, Sendable {
     }
 
     public var hasIncompleteWarning: Bool {
-        !isComplete
+        !isComplete && !isAcknowledged
     }
 
     public var hasNotableAlert: Bool {
@@ -159,6 +162,7 @@ public struct SubscribedFolderCheckResult: Identifiable, Sendable {
 
 /// Thread-safe persistent store for user-subscribed remote folders (`subscriptions.json`).
 public final class FolderSubscriptionStore: @unchecked Sendable {
+    public static let shared = FolderSubscriptionStore()
     private let fileURL: URL
     private let lock = NSLock()
     private let ioQueue = DispatchQueue(label: "com.yuanftp.subscriptions.io", qos: .utility)

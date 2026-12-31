@@ -403,7 +403,11 @@ extension L10n {
         "remote.newPane.help": "Add a side-by-side remote connection pane",
         "remote.closePane": "Close this remote pane",
         "remote.switchServer": "Switch or Connect Bookmark",
+        "sidebar.connectInCurrentPane": "Connect in Current Pane",
         "sidebar.openInNewPane": "Connect in New Side-by-Side Pane",
+        "remote.openFolderInNewPane": "Open Folder in New Pane",
+        "remote.openInNewWindow": "Open Current Connection in New Window",
+        "remote.sharedConnectionToast": "Server limits concurrent connections; sharing the active session",
         "search.remoteInlineTitle": "Remote Global Search",
         "search.localInlineTitle": "Local Global Search",
         "search.closePane": "Close Global Search Pane",
@@ -490,6 +494,8 @@ extension L10n {
         "settings.section.localIndex": "Local File Index & Cache",
         "settings.autoBuildLocalIndex": "Automatically build & cache local file index in background",
         "settings.autoBuildLocalIndex.hint": "Uses low-priority parallel getattrlistbulk crawling with a zero-copy mmap binary cache (local_index_v4.bin) and real-time FSEvents delta sync without stalling the UI.",
+        "settings.autoIndexOnConnect.hoverHelp": "Off by default. When enabled, YuanFTP reads remote directory listings in the background on connect, which uses extra runtime memory (RAM, scaling with server size) and background connection slots. Yields automatically to foreground browsing on limited servers.",
+        "settings.autoBuildLocalIndex.hoverHelp": "Off by default. Requires permission to read local folders (macOS may prompt for Desktop, Documents, Downloads, etc.), and uses runtime memory (RAM) plus a small amount of disk cache while scanning and indexing in the background.",
         "settings.localIndex.statusReady": "Cached %d items · %@ · Updated %@",
         "settings.localIndex.statusBuilding": "Indexing in background · %d items scanned (%d%%)",
         "settings.localIndex.statusEmpty": "No local file index cache yet",
@@ -530,6 +536,13 @@ extension L10n {
         "sub.errConnectLimited": "Connection limited by server concurrency cap — retrying sequentially when idle",
         "sub.rowScanningLive": "Scanning subfolders (%d dir(s) checked) · Current: %@",
         "sub.rowQueuedWaiting": "Queued (starts after the previous subscription finishes completely)",
-        "sub.bannerViewList": "View List"
+        "sub.bannerViewList": "View List",
+        "search.globalBadge": "G",
+        "drawer.collapse": "Collapse transfer panel",
+        "common.copy": "Copy",
+        "vm.retryRequiresOriginalServer": "Reconnect to the original server before retrying this transfer",
+        "preview.unsavedTitle": "Unsaved Changes",
+        "preview.unsavedMessage": "Closing now will discard your unsaved edits. Are you sure?",
+        "preview.discard": "Discard Changes"
     ]
 }

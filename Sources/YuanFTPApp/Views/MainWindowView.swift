@@ -4,6 +4,7 @@ import YuanFTPCore
 struct MainWindowView: View {
     @ObservedObject var vm: WorkspaceViewModel
     @ObservedObject var settings: AppSettings
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         NavigationSplitView {
@@ -12,21 +13,20 @@ struct MainWindowView: View {
         } detail: {
             VStack(spacing: 0) {
                 Divider()
-                if vm.showBottomDrawer {
-                    ResizableSplitView(
-                        axis: .vertical,
-                        initialRatio: 0.74,
-                        minLeading: 240,
-                        minTrailing: 130
-                    ) {
-                        workspacePanesArea
-                    } trailing: {
-                        TransferConsoleDrawer(vm: vm, settings: settings)
-                    }
-                } else {
+                ResizableSplitView(
+                    axis: .vertical,
+                    initialRatio: 0.74,
+                    minLeading: 240,
+                    minTrailing: vm.showBottomDrawer ? 130 : 26,
+                    fixedTrailingSize: vm.showBottomDrawer ? nil : 26
+                ) {
                     workspacePanesArea
-                    Divider()
-                    CollapsedTransferStatusStrip(vm: vm, settings: settings)
+                } trailing: {
+                    if vm.showBottomDrawer {
+                        TransferConsoleDrawer(vm: vm, settings: settings)
+                    } else {
+                        CollapsedTransferStatusStrip(vm: vm, settings: settings)
+                    }
                 }
             }
             .overlay(alignment: .bottom) {
@@ -65,6 +65,7 @@ struct MainWindowView: View {
         }
         .sheet(item: $vm.previewContext) { ctx in
             PreviewEditSheet(vm: vm, settings: settings, context: ctx)
+                .id(ctx.id)
         }
         .sheet(isPresented: $vm.showSettingsSheet) {
             SettingsView(settings: settings, isSheet: true)
@@ -166,10 +167,14 @@ struct MainWindowView: View {
             .listStyle(.sidebar)
             .contextMenu(forSelectionType: UUID.self) { ids in
                 if let id = ids.first, let profile = vm.profiles.first(where: { $0.id == id }) {
-                    Button(settings.t("common.connect")) { Task { await vm.connect(to: profile) } }
+                    Button(settings.t("sidebar.connectInCurrentPane")) { Task { await vm.connect(to: profile) } }
                     Button(settings.t("sidebar.openInNewPane")) {
                         vm.addRemotePane(connectProfile: profile)
                     }
+                    Button(settings.t("sidebar.openInNewWindow")) {
+                        openWindow(id: "workspace", value: WorkspaceLaunchRequest(connectProfileID: profile.id))
+                    }
+                    Divider()
                     Button(settings.t("common.editEllipsis")) { vm.presentEditProfile(profile) }
                     Button(settings.t("common.duplicate")) { vm.duplicateProfile(profile) }
                     Divider()
@@ -177,7 +182,7 @@ struct MainWindowView: View {
                 }
             } primaryAction: { ids in
                 if let id = ids.first, let profile = vm.profiles.first(where: { $0.id == id }) {
-                    Task { await vm.connect(to: profile) }
+                    Task { await vm.connectSmart(to: profile) }
                 }
             }
 
@@ -185,7 +190,7 @@ struct MainWindowView: View {
             HStack(spacing: 8) {
                 Button {
                     if let id = vm.selectedProfileID, let p = vm.profiles.first(where: { $0.id == id }) {
-                        Task { await vm.connect(to: p) }
+                        Task { await vm.connectSmart(to: p) }
                     } else {
                         vm.presentNewConnection()
                     }
@@ -219,17 +224,19 @@ struct MainWindowView: View {
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         ToolbarItem(placement: .primaryAction) {
-            if vm.isConnected {
+            Button {
+                vm.presentNewConnection()
+            } label: {
+                Label(settings.t("toolbar.newConnection"), systemImage: "plus.circle")
+            }
+        }
+
+        if vm.isConnected {
+            ToolbarItem(placement: .primaryAction) {
                 Button {
                     Task { await vm.disconnect() }
                 } label: {
                     Label(settings.t("common.disconnect"), systemImage: "eject")
-                }
-            } else {
-                Button {
-                    vm.presentNewConnection()
-                } label: {
-                    Label(settings.t("toolbar.newConnection"), systemImage: "plus.circle")
                 }
             }
         }
@@ -244,35 +251,39 @@ struct MainWindowView: View {
         }
 
         ToolbarItem(placement: .primaryAction) {
-            let selectedDisplayed = vm.displayedRemoteItems.filter { vm.selectedRemoteIDs.contains($0.id) }
+            let hasSelectedDisplayed = vm.displayedRemoteItems.contains { vm.selectedRemoteIDs.contains($0.id) }
             if vm.localPanes.count <= 1 {
                 Button {
-                    if !selectedDisplayed.isEmpty { vm.requestDownloads(items: selectedDisplayed) }
+                    let current = vm.displayedRemoteItems.filter { vm.selectedRemoteIDs.contains($0.id) }
+                    if !current.isEmpty { vm.requestDownloads(items: current) }
                 } label: {
                     Label(settings.t("common.download"), systemImage: "arrow.down.doc")
                 }
-                .disabled(!vm.isConnected || selectedDisplayed.isEmpty)
+                .disabled(!vm.isConnected || !hasSelectedDisplayed)
             } else {
                 Menu {
                     ForEach(Array(vm.localPanes.enumerated()), id: \.element.id) { index, pane in
                         Button(settings.tf("remote.downloadTo", vm.paneDisplayLabel(at: index))) {
-                            if !selectedDisplayed.isEmpty {
-                                vm.requestDownloads(items: selectedDisplayed, explicitDestination: pane.directoryURL)
+                            let current = vm.displayedRemoteItems.filter { vm.selectedRemoteIDs.contains($0.id) }
+                            if !current.isEmpty {
+                                vm.requestDownloads(items: current, explicitDestination: pane.directoryURL)
                             }
                         }
                     }
                     Divider()
                     Button(settings.t("local.chooseOtherFolder")) {
-                        if !selectedDisplayed.isEmpty {
-                            vm.chooseCustomDownloadFolderAndEnqueue(items: selectedDisplayed)
+                        let current = vm.displayedRemoteItems.filter { vm.selectedRemoteIDs.contains($0.id) }
+                        if !current.isEmpty {
+                            vm.chooseCustomDownloadFolderAndEnqueue(items: current)
                         }
                     }
                 } label: {
                     Label(settings.t("common.download"), systemImage: "arrow.down.doc")
                 } primaryAction: {
-                    if !selectedDisplayed.isEmpty { vm.requestDownloads(items: selectedDisplayed) }
+                    let current = vm.displayedRemoteItems.filter { vm.selectedRemoteIDs.contains($0.id) }
+                    if !current.isEmpty { vm.requestDownloads(items: current) }
                 }
-                .disabled(!vm.isConnected || selectedDisplayed.isEmpty)
+                .disabled(!vm.isConnected || !hasSelectedDisplayed)
             }
         }
 
@@ -296,11 +307,11 @@ struct MainWindowView: View {
                 } label: {
                     Label(settings.t("search.remoteInlineTitle"), systemImage: vm.showRemoteGlobalSearch ? "checkmark" : "externaldrive")
                 }
-                .disabled(!vm.isConnected || !vm.canListDirectory)
+                .disabled(!vm.showRemoteGlobalSearch && (!vm.isConnected || !vm.canListDirectory))
             } label: {
                 Label(settings.t("search.openWindow"), systemImage: "magnifyingglass.circle")
             } primaryAction: {
-                if vm.focusedSide == .remote && vm.isConnected && vm.canListDirectory {
+                if (!settings.showDualPane || vm.focusedSide == .remote) && vm.isConnected && vm.canListDirectory {
                     if vm.showRemoteGlobalSearch {
                         vm.showRemoteGlobalSearch = false
                     } else {
@@ -365,6 +376,12 @@ struct MainWindowView: View {
                     vm.openSubscriptionSheet()
                 } label: {
                     Label(settings.t("sub.manageMenu"), systemImage: "bell.badge")
+                }
+
+                Button {
+                    openWindow(id: "workspace", value: WorkspaceLaunchRequest())
+                } label: {
+                    Label(settings.t("window.newWindow"), systemImage: "macwindow.badge.plus")
                 }
 
                 Divider()

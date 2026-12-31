@@ -78,8 +78,11 @@ struct DownloadTargetPickerSheet: View {
                     let items = prompt.items
                     let openDone = prompt.openWhenDone
                     let multi = prompt.useMultiEndpoint
+                    let sourcePaneID = prompt.sourceRemotePaneID
                     dismiss()
-                    vm.chooseCustomDownloadFolderAndEnqueue(items: items, openWhenDone: openDone, useMultiEndpoint: multi, sourceRemotePaneID: prompt.sourceRemotePaneID)
+                    vm.runAfterSheetDismiss {
+                        vm.chooseCustomDownloadFolderAndEnqueue(items: items, openWhenDone: openDone, useMultiEndpoint: multi, sourceRemotePaneID: sourcePaneID)
+                    }
                 }
                 Spacer()
                 Button(settings.t("common.cancel")) { dismiss() }

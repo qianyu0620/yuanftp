@@ -149,7 +149,7 @@ private struct SingleLocalPaneCard: View {
                 let order: SortOrder = current.sortAscending ? .forward : .reverse
                 switch current.sortField {
                 case .defaultOrder: return []
-                case .name: return [KeyPathComparator(\.name, comparator: .localizedStandard, order: order)]
+                case .name: return [KeyPathComparator(\.name, order: order)]
                 case .size: return [KeyPathComparator(\.sortableSize, order: order)]
                 case .modified: return [KeyPathComparator(\.sortableModifiedTime, order: order)]
                 }
@@ -189,11 +189,13 @@ private struct SingleLocalPaneCard: View {
         }
         .onDrop(of: [DragPayloadHelper.remoteDragUTI], isTargeted: $isRemoteDropTargeted) { providers in
             DragPayloadHelper.loadRemoteDrop(from: providers) { sourceWindowID, sourceRemotePaneID, items in
-                let sourceVM = WorkspaceRegistry.shared.viewModel(for: sourceWindowID) ?? vm
-                let sourcePane = sourceVM.remotePane(id: sourceRemotePaneID) ?? sourceVM.activeRemotePane
-                sourceVM.requestDownloads(from: sourcePane, items: items, explicitDestination: pane.directoryURL)
+                vm.handleRemoteDrop(sourceWindowID: sourceWindowID, sourceRemotePaneID: sourceRemotePaneID, items: items, destination: pane.directoryURL)
             }
             return true
+        }
+        .onChange(of: pane.directoryURL) { _, _ in
+            isEditingPath = false
+            showInlineFilter = false
         }
         .overlay {
             if isRemoteDropTargeted {
@@ -266,6 +268,12 @@ private struct SingleLocalPaneCard: View {
                             pathInputBinding.wrappedValue = pane.directoryURL.path
                             isEditingPath = false
                         }
+                        .onChange(of: isPathFieldFocused) { oldFocused, newFocused in
+                            if oldFocused && !newFocused && isEditingPath {
+                                pathInputBinding.wrappedValue = pane.directoryURL.path
+                                isEditingPath = false
+                            }
+                        }
                     Button {
                         pathInputBinding.wrappedValue = pane.directoryURL.path
                         isEditingPath = false
@@ -295,6 +303,7 @@ private struct SingleLocalPaneCard: View {
                         helpText: settings.t("search.currentFolderHelp")
                     ) {
                         vm.focusLocalPane(pane.id)
+                        isEditingPath = false
                         showInlineFilter = true
                         DispatchQueue.main.async { isFilterFieldFocused = true }
                     }
@@ -374,9 +383,7 @@ private struct SingleLocalPaneCard: View {
                                 .buttonStyle(.plain)
                                 .onDrop(of: [DragPayloadHelper.remoteDragUTI], isTargeted: nil) { providers in
                                     DragPayloadHelper.loadRemoteDrop(from: providers) { sourceWindowID, sourceRemotePaneID, items in
-                                        let sourceVM = WorkspaceRegistry.shared.viewModel(for: sourceWindowID) ?? vm
-                                        let sourcePane = sourceVM.remotePane(id: sourceRemotePaneID) ?? sourceVM.activeRemotePane
-                                        sourceVM.requestDownloads(from: sourcePane, items: items, explicitDestination: segURL)
+                                        vm.handleRemoteDrop(sourceWindowID: sourceWindowID, sourceRemotePaneID: sourceRemotePaneID, items: items, destination: segURL)
                                     }
                                     return true
                                 }
@@ -966,9 +973,9 @@ private struct SingleLocalPaneCard: View {
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
             Spacer()
-            if !pane.selectedIDs.isEmpty && vm.hasAnyConnectedRemotePane {
+            let selectedURLs = pane.displayedItems.filter { pane.selectedIDs.contains($0.id) }.map(\.url)
+            if !selectedURLs.isEmpty && vm.hasAnyConnectedRemotePane {
                 let connected = vm.connectedRemotePanes
-                let selectedURLs = pane.items.filter { pane.selectedIDs.contains($0.id) }.map(\.url)
                 if connected.count == 1, let singleRemote = connected.first {
                     Button {
                         vm.enqueueUploads(urls: selectedURLs, targetPaneID: singleRemote.id)
@@ -1042,9 +1049,7 @@ struct LocalFolderDropRowView<Content: View>: View {
             )
             .onDrop(of: [DragPayloadHelper.remoteDragUTI], isTargeted: $isTargeted) { providers in
                 DragPayloadHelper.loadRemoteDrop(from: providers) { sourceWindowID, sourceRemotePaneID, items in
-                    let sourceVM = WorkspaceRegistry.shared.viewModel(for: sourceWindowID) ?? vm
-                    let sourcePane = sourceVM.remotePane(id: sourceRemotePaneID) ?? sourceVM.activeRemotePane
-                    sourceVM.requestDownloads(from: sourcePane, items: items, explicitDestination: folderURL)
+                    vm.handleRemoteDrop(sourceWindowID: sourceWindowID, sourceRemotePaneID: sourceRemotePaneID, items: items, destination: folderURL)
                 }
                 return true
             }

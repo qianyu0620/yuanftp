@@ -428,7 +428,11 @@ extension L10n {
         "remote.newPane.help": "新增一个并列远端连接分栏",
         "remote.closePane": "关闭此连接分栏",
         "remote.switchServer": "切换或连接书签",
+        "sidebar.connectInCurrentPane": "在当前分栏连接",
         "sidebar.openInNewPane": "在右侧新分栏连接",
+        "remote.openFolderInNewPane": "在新分栏打开此文件夹",
+        "remote.openInNewWindow": "在新窗口中打开当前连接",
+        "remote.sharedConnectionToast": "服务器限制并发连接数，已共享复用当前连接",
         "search.remoteInlineTitle": "远端全局搜索",
         "search.localInlineTitle": "本地全局搜索",
         "search.closePane": "关闭全局搜索栏",
@@ -515,6 +519,8 @@ extension L10n {
         "settings.section.localIndex": "本地文件索引与缓存",
         "settings.autoBuildLocalIndex": "自动在后台建立并缓存本地全盘文件索引",
         "settings.autoBuildLocalIndex.hint": "开启后使用低优先级并行 getattrlistbulk 扫描并写入零拷贝 mmap 二进制缓存（local_index_v4.bin），结合 FSEvents 实时增量同步，不占用前台界面与磁盘响应。",
+        "settings.autoIndexOnConnect.hoverHelp": "默认关闭。开启后，连接服务器时会在后台读取远程目录结构与文件列表权限，可能占用额外连接槽位与运行内存（目录越多占用越高）。遇到并发受限服务器时会自动避让前台操作。",
+        "settings.autoBuildLocalIndex.hoverHelp": "默认关闭。开启后，需要读取本地磁盘/主目录及桌面、文稿、下载等对应文件夹权限（macOS 可能弹出权限提示），并会在后台扫描与缓存索引时占用一定的运行内存（RAM）与少量磁盘空间。",
         "settings.localIndex.statusReady": "已缓存 %d 项 · %@ · 更新于 %@",
         "settings.localIndex.statusBuilding": "正在后台建立索引 · 已扫描 %d 项 (%d%%)",
         "settings.localIndex.statusEmpty": "尚未建立本地文件索引缓存",
@@ -555,6 +561,13 @@ extension L10n {
         "sub.errConnectLimited": "连接受限（服务器限制并发连接数），将在空闲时或单连接模式下重试",
         "sub.rowScanningLive": "正在递归检查子目录（已扫 %d 个目录）· 当前：%@",
         "sub.rowQueuedWaiting": "排队等待中（待前一个订阅文件夹全部检查完毕后开始）",
-        "sub.bannerViewList": "查看订阅列表"
+        "sub.bannerViewList": "查看订阅列表",
+        "search.globalBadge": "全",
+        "drawer.collapse": "收起传输面板",
+        "common.copy": "复制",
+        "vm.retryRequiresOriginalServer": "请先重新连接到该任务原本所属的服务器再重试",
+        "preview.unsavedTitle": "有未保存的修改",
+        "preview.unsavedMessage": "关闭后将丢失当前未保存的更改，是否确定放弃？",
+        "preview.discard": "放弃更改"
     ]
 }

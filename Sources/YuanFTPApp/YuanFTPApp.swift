@@ -5,6 +5,7 @@ import YuanFTPCore
 struct WorkspaceLaunchRequest: Codable, Hashable {
     var id: UUID = UUID()
     var connectProfileID: UUID? = nil
+    var initialPath: String? = nil
 }
 
 private struct ActiveWorkspaceVMKey: FocusedValueKey {
@@ -19,6 +20,8 @@ extension FocusedValues {
 }
 
 final class YuanAppDelegate: NSObject, NSApplicationDelegate {
+    private var isTerminatingAfterCleanup = false
+
     func applicationWillFinishLaunching(_ notification: Notification) {
         // Show hover tooltips promptly (200 ms instead of default ~1.5–2 s).
         UserDefaults.standard.set(200, forKey: "NSInitialToolTipDelay")
@@ -31,6 +34,31 @@ final class YuanAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if isTerminatingAfterCleanup { return .terminateNow }
+        let vms = WorkspaceRegistry.shared.allViewModels
+        guard !vms.isEmpty else { return .terminateNow }
+        isTerminatingAfterCleanup = true
+        var didReply = false
+        let replyOnce: @MainActor () -> Void = {
+            guard !didReply else { return }
+            didReply = true
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+        let cleanupTask = Task { @MainActor in
+            for vm in vms {
+                await vm.cleanupForWindowClose()
+            }
+            replyOnce()
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(4))
+            cleanupTask.cancel()
+            replyOnce()
+        }
+        return .terminateLater
     }
 }
 
@@ -48,7 +76,7 @@ private struct WorkspaceWindowHost: View {
                 guard !didAutoConnect, let profileID = request.connectProfileID else { return }
                 didAutoConnect = true
                 if let profile = vm.profiles.first(where: { $0.id == profileID }) {
-                    await vm.connect(to: profile)
+                    await vm.activeRemotePane.connect(to: profile, initialPathOverride: request.initialPath)
                 }
             }
             .onDisappear {
@@ -96,7 +124,7 @@ struct YuanFTPApp: App {
 
                 Button(settings.t("search.openWindow")) {
                     if let vm = focusedVM {
-                        if vm.isConnected && vm.canListDirectory {
+                        if vm.focusedSide == .remote && vm.isConnected && vm.canListDirectory {
                             vm.openRemoteGlobalSearch()
                         } else {
                             vm.openLocalGlobalSearch()

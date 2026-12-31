@@ -83,14 +83,27 @@ public struct ConnectionProfile: Identifiable, Codable, Hashable, Sendable {
         return host.isEmpty ? "未命名连接" : "\(host):\(port)"
     }
 
+    private var normalizedS3EndpointComponents: URLComponents? {
+        let epRaw = s3Endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !epRaw.isEmpty else { return nil }
+        let withScheme = (epRaw.lowercased().hasPrefix("http://") || epRaw.lowercased().hasPrefix("https://"))
+            ? epRaw
+            : "https://\(epRaw)"
+        return URLComponents(string: withScheme)
+    }
+
     public var endpointHost: String {
         if protocolType == .s3 {
-            if let url = URL(string: s3Endpoint), let h = url.host, !h.isEmpty {
+            if let comps = normalizedS3EndpointComponents, let h = comps.host, !h.isEmpty {
                 return h
             }
-            return host.isEmpty ? "s3.\(s3Region).amazonaws.com" : host
+            let region = s3Region.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effRegion = region.isEmpty ? "us-east-1" : region
+            return host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "s3.\(effRegion).amazonaws.com"
+                : host.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return host
+        return host.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public var effectiveUsername: String {
@@ -98,17 +111,38 @@ public struct ConnectionProfile: Identifiable, Codable, Hashable, Sendable {
             return "anonymous"
         }
         if protocolType == .s3 {
-            return s3AccessKeyID
+            return s3AccessKeyID.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return username
+        return username.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Unique key identifying this server + user for directory update snapshots.
     public var snapshotServerKey: String {
         if protocolType == .s3 {
-            let ep = s3Endpoint.isEmpty ? "aws-\(s3Region)" : s3Endpoint.lowercased()
-            return "s3://\(s3AccessKeyID)@\(ep)/\(s3Bucket)"
+            let regionRaw = s3Region.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let effRegion = regionRaw.isEmpty ? "us-east-1" : regionRaw
+            let bucket = s3Bucket.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ak = s3AccessKeyID.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ep: String
+            if let comps = normalizedS3EndpointComponents, let h = comps.host, !h.isEmpty {
+                let scheme = (comps.scheme ?? "https").lowercased()
+                let hostLower = h.lowercased()
+                let portPart: String
+                if let p = comps.port {
+                    let isDefault = (scheme == "http" && p == 80) || (scheme == "https" && p == 443)
+                    portPart = isDefault ? "" : ":\(p)"
+                } else {
+                    portPart = ""
+                }
+                var pathPart = comps.path
+                while pathPart.hasSuffix("/") { pathPart.removeLast() }
+                ep = "\(scheme)://\(hostLower)\(portPart)\(pathPart)"
+            } else {
+                ep = "aws-\(effRegion)"
+            }
+            return "s3://\(ak)@\(ep)/\(bucket)"
         }
-        return "\(protocolType.rawValue)://\(effectiveUsername.lowercased())@\(host.lowercased()):\(port)"
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "\(protocolType.rawValue)://\(effectiveUsername.lowercased())@\(cleanHost):\(port)"
     }
 }

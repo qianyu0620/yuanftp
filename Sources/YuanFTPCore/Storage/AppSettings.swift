@@ -47,6 +47,29 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
     public static let maxManualIndexConcurrency = 12
 
     private let defaults: UserDefaults
+    private let languageLock = NSLock()
+    private var _lockedAppLanguage: AppLanguage = .system
+    private var _lockedPreserveRemoteTimestamp: Bool = true
+    private var _lockedShowHiddenLocalFiles: Bool = false
+    private var _lockedUploadFilenameEncoding: UploadFilenameEncoding = .matchServer
+
+    public var threadSafePreserveRemoteTimestamp: Bool {
+        languageLock.lock()
+        defer { languageLock.unlock() }
+        return _lockedPreserveRemoteTimestamp
+    }
+
+    public var threadSafeShowHiddenLocalFiles: Bool {
+        languageLock.lock()
+        defer { languageLock.unlock() }
+        return _lockedShowHiddenLocalFiles
+    }
+
+    public var threadSafeUploadFilenameEncoding: UploadFilenameEncoding {
+        languageLock.lock()
+        defer { languageLock.unlock() }
+        return _lockedUploadFilenameEncoding
+    }
 
     private enum Keys {
         static let filterMacJunkOnUpload = "filterMacJunkOnUpload"
@@ -83,7 +106,12 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
     }
 
     @Published public var preserveRemoteTimestamp: Bool {
-        didSet { defaults.set(preserveRemoteTimestamp, forKey: Keys.preserveRemoteTimestamp) }
+        didSet {
+            languageLock.lock()
+            _lockedPreserveRemoteTimestamp = preserveRemoteTimestamp
+            languageLock.unlock()
+            defaults.set(preserveRemoteTimestamp, forKey: Keys.preserveRemoteTimestamp)
+        }
     }
 
     @Published public var defaultConflictPolicy: TransferConflictPolicy {
@@ -91,7 +119,12 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
     }
 
     @Published public var showHiddenLocalFiles: Bool {
-        didSet { defaults.set(showHiddenLocalFiles, forKey: Keys.showHiddenLocalFiles) }
+        didSet {
+            languageLock.lock()
+            _lockedShowHiddenLocalFiles = showHiddenLocalFiles
+            languageLock.unlock()
+            defaults.set(showHiddenLocalFiles, forKey: Keys.showHiddenLocalFiles)
+        }
     }
 
     @Published public var showDualPane: Bool {
@@ -206,12 +239,22 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
     }
 
     @Published public var appLanguage: AppLanguage {
-        didSet { defaults.set(appLanguage.rawValue, forKey: Keys.appLanguage) }
+        didSet {
+            languageLock.lock()
+            _lockedAppLanguage = appLanguage
+            languageLock.unlock()
+            defaults.set(appLanguage.rawValue, forKey: Keys.appLanguage)
+        }
     }
 
     /// Default `.matchServer` so uploading Chinese filenames to GBK FTP servers avoids mojibake.
     @Published public var uploadFilenameEncoding: UploadFilenameEncoding {
-        didSet { defaults.set(uploadFilenameEncoding.rawValue, forKey: Keys.uploadFilenameEncoding) }
+        didSet {
+            languageLock.lock()
+            _lockedUploadFilenameEncoding = uploadFilenameEncoding
+            languageLock.unlock()
+            defaults.set(uploadFilenameEncoding.rawValue, forKey: Keys.uploadFilenameEncoding)
+        }
     }
 
     /// Default `false` (standard single-connection transfer). Users enable multi-endpoint mode on demand for faster transfers.
@@ -237,7 +280,10 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
     }
 
     public var resolvedLanguage: AppLanguage {
-        appLanguage == .system ? AppLanguage.resolveSystem() : appLanguage
+        languageLock.lock()
+        let lang = _lockedAppLanguage
+        languageLock.unlock()
+        return lang == .system ? AppLanguage.resolveSystem() : lang
     }
 
     public var resolvedLocale: Locale {
@@ -262,8 +308,11 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
         }
         if defaults.object(forKey: Keys.preserveRemoteTimestamp) == nil {
             self.preserveRemoteTimestamp = true
+            self._lockedPreserveRemoteTimestamp = true
         } else {
-            self.preserveRemoteTimestamp = defaults.bool(forKey: Keys.preserveRemoteTimestamp)
+            let val = defaults.bool(forKey: Keys.preserveRemoteTimestamp)
+            self.preserveRemoteTimestamp = val
+            self._lockedPreserveRemoteTimestamp = val
         }
         if let raw = defaults.string(forKey: Keys.defaultConflictPolicy),
            let policy = TransferConflictPolicy(rawValue: raw) {
@@ -271,7 +320,9 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
         } else {
             self.defaultConflictPolicy = .overwrite
         }
-        self.showHiddenLocalFiles = defaults.bool(forKey: Keys.showHiddenLocalFiles)
+        let showHidden = defaults.bool(forKey: Keys.showHiddenLocalFiles)
+        self.showHiddenLocalFiles = showHidden
+        self._lockedShowHiddenLocalFiles = showHidden
         if defaults.object(forKey: Keys.showDualPane) == nil {
             self.showDualPane = true
         } else {
@@ -297,8 +348,16 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
         } else {
             self.autoCheckSubscriptionsOnLaunch = defaults.bool(forKey: Keys.autoCheckSubscriptionsOnLaunch)
         }
-        self.autoBuildSearchIndexOnConnect = defaults.bool(forKey: Keys.autoBuildSearchIndexOnConnect)
-        self.autoBuildLocalSearchIndex = defaults.bool(forKey: Keys.autoBuildLocalSearchIndex)
+        if defaults.object(forKey: Keys.autoBuildSearchIndexOnConnect) == nil {
+            self.autoBuildSearchIndexOnConnect = false
+        } else {
+            self.autoBuildSearchIndexOnConnect = defaults.bool(forKey: Keys.autoBuildSearchIndexOnConnect)
+        }
+        if defaults.object(forKey: Keys.autoBuildLocalSearchIndex) == nil {
+            self.autoBuildLocalSearchIndex = false
+        } else {
+            self.autoBuildLocalSearchIndex = defaults.bool(forKey: Keys.autoBuildLocalSearchIndex)
+        }
         if let modeRaw = defaults.string(forKey: Keys.remoteIndexConcurrencyMode),
            let parsedMode = RemoteIndexConcurrencyMode(rawValue: modeRaw) {
             self.remoteIndexConcurrencyMode = parsedMode
@@ -333,14 +392,18 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
         }
         if let langRaw = defaults.string(forKey: Keys.appLanguage),
            let parsedLang = AppLanguage(rawValue: langRaw) {
+            self._lockedAppLanguage = parsedLang
             self.appLanguage = parsedLang
         } else {
+            self._lockedAppLanguage = .system
             self.appLanguage = .system
         }
         if let encRaw = defaults.string(forKey: Keys.uploadFilenameEncoding),
            let parsedEnc = UploadFilenameEncoding(rawValue: encRaw) {
+            self._lockedUploadFilenameEncoding = parsedEnc
             self.uploadFilenameEncoding = parsedEnc
         } else {
+            self._lockedUploadFilenameEncoding = .matchServer
             self.uploadFilenameEncoding = .matchServer
         }
         self.multiEndpointEnabled = defaults.bool(forKey: Keys.multiEndpointEnabled)

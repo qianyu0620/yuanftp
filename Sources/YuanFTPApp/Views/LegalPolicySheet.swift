@@ -90,7 +90,7 @@ struct LegalPolicySheet: View {
     private static let licenseZhHans = """
     YuanFTP 软件许可协议 — MITNC-1.0（禁止二开与商用附加限制版）
     版权所有 © 2026 qianyujinyuan (https://www.qianyujinyuan.top/)。保留所有权利。
-    生效日期：2026-12-30 · 适用版本：1.2.9 及后续官方版本
+    生效日期：2026-12-31 · 适用版本：1.2.10 及后续官方版本
 
     一、协议基础与附加限制
     YuanFTP 采用 MITNC-1.0（MIT Non-Commercial License 1.0）协议授权，并附加版权所有人明确声明的「禁止二次开发（No Derivative Works）」与「禁止商用（No Commercial Use）」强制限制条款。如通用 MITNC-1.0 条款与本附加限制存在冲突，一律以本附加限制条款为准。
@@ -119,7 +119,7 @@ struct LegalPolicySheet: View {
     private static let licenseZhHant = """
     YuanFTP 軟體授權協議 — MITNC-1.0（禁止二開與商用附加限制版）
     版權所有 © 2026 qianyujinyuan (https://www.qianyujinyuan.top/)。保留所有權利。
-    生效日期：2026-12-30 · 適用版本：1.2.9 及後續官方版本
+    生效日期：2026-12-31 · 適用版本：1.2.10 及後續官方版本
 
     一、協議基礎與附加限制
     YuanFTP 採用 MITNC-1.0（MIT Non-Commercial License 1.0）協議授權，並附加「禁止二次開發（No Derivative Works）」與「禁止商用（No Commercial Use）」強制限制條款。如有衝突，以本附加限制條款為準。
@@ -143,7 +143,7 @@ struct LegalPolicySheet: View {
     private static let licenseEn = """
     YuanFTP Software License — MITNC-1.0 (No-Derivatives & Non-Commercial Edition)
     Copyright © 2026 qianyujinyuan (https://www.qianyujinyuan.top/). All Rights Reserved.
-    Effective Date: 2026-12-30 · Version: 1.2.9 and subsequent official releases
+    Effective Date: 2026-12-31 · Version: 1.2.10 and subsequent official releases
 
     1. License Basis & Additional Restrictions
     YuanFTP is licensed under MITNC-1.0 (MIT Non-Commercial License 1.0) with explicit additional No-Derivative-Works and No-Commercial-Use restrictions. If generic MITNC-1.0 terms conflict with these restrictions, these additional restrictions prevail.

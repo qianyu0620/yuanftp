@@ -64,6 +64,7 @@ struct LocalFileItem: Identifiable, Hashable {
 
 extension Notification.Name {
     static let yuanFTPProfilesDidChange = Notification.Name("com.yuanftp.profilesDidChange")
+    static let yuanFTPSubscriptionsDidChange = Notification.Name("com.yuanftp.subscriptionsDidChange")
 }
 
 struct LocalPaneState: Identifiable, Hashable {
@@ -193,6 +194,7 @@ struct PendingDownloadPrompt: Identifiable {
 struct PreviewEditContext: Identifiable {
     let id = UUID()
     let sourceRemotePaneID: UUID
+    let sourceServerKey: String?
     let remoteItem: RemoteItem
     let localTempURL: URL
     let initialText: String
@@ -204,14 +206,14 @@ struct PreviewEditContext: Identifiable {
 final class WorkspaceViewModel: ObservableObject {
     let windowID = UUID()
 
-    // Shared Stores (accessible to RemotePaneSession)
-    internal let profileStore = ProfileStore()
-    internal let vault = CredentialVault()
-    internal let snapshotStore = DirectorySnapshotStore()
-    internal let subscriptionStore = FolderSubscriptionStore()
-    internal let remoteIndexStore = RemoteSearchIndexStore()
-    internal let localFolderSizeStore = LocalFolderSizeStore()
-    internal let historyStore = TransferHistoryStore()
+    // Shared Singleton Stores (prevents multi-window JSON disk clobbering)
+    internal let profileStore = ProfileStore.shared
+    internal let vault = CredentialVault.shared
+    internal let snapshotStore = DirectorySnapshotStore.shared
+    internal let subscriptionStore = FolderSubscriptionStore.shared
+    internal let remoteIndexStore = RemoteSearchIndexStore.shared
+    internal let localFolderSizeStore = LocalFolderSizeStore.shared
+    internal let historyStore = TransferHistoryStore.shared
     internal let settings = AppSettings.shared
 
     // Profiles & Storage
@@ -283,13 +285,37 @@ final class WorkspaceViewModel: ObservableObject {
     @Published var activeGlobalScanningSubID: String? = nil
     @Published var activeGlobalScanningSubpath: String = ""
     @Published var activeGlobalScanningDirCount: Int = 0
-    internal var knownSingleSlotHosts: Set<String> = []
+    internal var knownSingleSlotHosts: Set<String> {
+        get { WorkspaceRegistry.shared.knownSingleSlotHosts }
+        set { WorkspaceRegistry.shared.knownSingleSlotHosts = newValue }
+    }
     internal var inFlightServerSubscriptionScan: [String: Task<[SubscribedFolderCheckResult], Never>] = [:]
+    internal var inFlightGlobalScanWorkersByServer: [String: [any RemoteClient]] = [:]
+    internal var inFlightServerScanHostKey: [String: String] = [:]
     private var lastGlobalSubscriptionCheckAtByServer: [String: CFAbsoluteTime] = [:]
+    private var manualGlobalSubscriptionTask: Task<Void, Never>?
+    private var subscriptionsObserver: NSObjectProtocol?
+    private var hasCleanedUpForClose = false
+    private var localSearchGeneration: UInt64 = 0
+    private var localSizeGeneration: [UUID: UInt64] = [:]
     @Published var activeUserGuideTab: UserGuideTab?
     @Published var previewContext: PreviewEditContext?
     @Published var showSettingsSheet = false
     @Published var toastMessage: String?
+
+    var liveLocalIndexBuildProgress: (scanned: Int, progress: Double) {
+        if let p = latestLocalCrawlProgress, !p.isCompleted {
+            return (p.scannedCount, p.progress)
+        }
+        return (globalLocalSearchScannedCount, globalLocalSearchProgress)
+    }
+
+    func runAfterSheetDismiss(_ action: @escaping @MainActor () -> Void) {
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(260))
+            action()
+        }
+    }
 
     private var logSaveWorkItem: Task<Void, Never>?
     private var logFlushTask: Task<Void, Never>?
@@ -311,6 +337,7 @@ final class WorkspaceViewModel: ObservableObject {
     private var globalLocalSearchTask: Task<Void, Never>?
     private var profilesObserver: NSObjectProtocol?
     private var launchSubscriptionTask: Task<Void, Never>?
+    private var pendingConnectionTargetPaneID: UUID?
     private static var didRunLaunchSubscriptionCheck = false
 
     // MARK: - Active Remote Pane Convenience Accessors
@@ -344,10 +371,70 @@ final class WorkspaceViewModel: ObservableObject {
 
     func connectedPaneCountOnSameHost(as profile: ConnectionProfile) -> Int {
         let key = hostCoordinationKey(for: profile)
-        return remotePanes.filter { pane in
-            guard pane.isConnected, let p = pane.activeProfile else { return false }
-            return hostCoordinationKey(for: p) == key
-        }.count
+        return max(
+            WorkspaceRegistry.shared.allConnectedPaneCount(onHostKey: key),
+            remotePanes.filter { pane in
+                guard pane.isConnected, let p = pane.activeProfile else { return false }
+                return hostCoordinationKey(for: p) == key
+            }.count
+        )
+    }
+
+    func preemptGlobalSubscriptionScanForInteractiveConnect(forHostKey hostKey: String, targetServerKey: String? = nil) async {
+        let matchingKeys = inFlightServerSubscriptionScan.keys.filter { key in
+            (targetServerKey != nil && key == targetServerKey) || inFlightServerScanHostKey[key] == hostKey
+        }
+        guard !matchingKeys.isEmpty else { return }
+
+        var tasksToAwait: [Task<[SubscribedFolderCheckResult], Never>] = []
+        var workersToDisconnect: [any RemoteClient] = []
+        for key in matchingKeys {
+            if let task = inFlightServerSubscriptionScan.removeValue(forKey: key) {
+                task.cancel()
+                tasksToAwait.append(task)
+            }
+            if let workers = inFlightGlobalScanWorkersByServer.removeValue(forKey: key) {
+                workersToDisconnect.append(contentsOf: workers)
+            }
+            inFlightServerScanHostKey.removeValue(forKey: key)
+        }
+
+        for worker in workersToDisconnect {
+            await worker.disconnect()
+        }
+        for task in tasksToAwait {
+            _ = await task.value
+        }
+        if !workersToDisconnect.isEmpty {
+            // Brief grace pause so strict 1-slot servers reap the closed TCP session before interactive connect.
+            try? await Task.sleep(for: .milliseconds(150))
+        }
+    }
+
+    func preemptGlobalSubscriptionScanForInteractiveConnect(profile: ConnectionProfile) async {
+        let hostKey = hostCoordinationKey(for: profile)
+        let targetServerKey = profile.snapshotServerKey
+        await preemptGlobalSubscriptionScanForInteractiveConnect(forHostKey: hostKey, targetServerKey: targetServerKey)
+        await WorkspaceRegistry.shared.preemptAllGlobalSubscriptionScans(forHostKey: hostKey)
+    }
+
+    func hasFreshCompleteGlobalSubscriptionResults(
+        forServerKey serverKey: String,
+        expectedSubs: [SubscribedFolder],
+        maxAgeSeconds: TimeInterval = 600
+    ) -> Bool {
+        guard !expectedSubs.isEmpty else { return false }
+        let lastCheck = lastGlobalSubscriptionCheckAtByServer[serverKey] ?? 0
+        guard lastCheck > 0, (CFAbsoluteTimeGetCurrent() - lastCheck) <= maxAgeSeconds else {
+            return false
+        }
+        guard let results = globalSubscriptionResultsByServer[serverKey], !results.isEmpty else {
+            return false
+        }
+        let byID = Dictionary(uniqueKeysWithValues: results.map { ($0.id, $0) })
+        return expectedSubs.allSatisfy { sub in
+            byID[sub.id]?.isComplete == true
+        }
     }
 
     func openSubscriptionSheet(paneID: UUID? = nil) {
@@ -361,13 +448,18 @@ final class WorkspaceViewModel: ObservableObject {
            !pane.subscribedFoldersForCurrentServer.isEmpty,
            !pane.isCheckingSubscriptions,
            !isCheckingAllSubscriptions {
-            let serverKey = pane.activeProfile?.snapshotServerKey ?? ""
-            let lastCheck = max(lastGlobalSubscriptionCheckAtByServer[serverKey] ?? 0, pane.lastSubscriptionCheckFinishedAt)
-            let needsFullCheck = pane.subscriptionResults.count < pane.subscribedFoldersForCurrentServer.count
-                || pane.subscriptionResults.contains(where: \.hasIncompleteWarning)
-                || (CFAbsoluteTimeGetCurrent() - lastCheck > 10.0)
-            if needsFullCheck {
-                pane.checkSubscribedFolders(manual: false, autoOpenSheetOnChanges: false, isPeriodicWatch: false)
+            let byID = Dictionary(uniqueKeysWithValues: pane.subscriptionResults.map { ($0.id, $0) })
+            let uncheckedOrIncompleteSubs = pane.subscribedFoldersForCurrentServer.filter { sub in
+                guard let r = byID[sub.id] else { return true }
+                return r.hasIncompleteWarning
+            }
+            if !uncheckedOrIncompleteSubs.isEmpty {
+                pane.checkSubscribedFolders(
+                    manual: false,
+                    autoOpenSheetOnChanges: false,
+                    isPeriodicWatch: false,
+                    targetSubscriptions: uncheckedOrIncompleteSubs
+                )
             }
         } else if !isCheckingAllSubscriptions && settings.enableDirectorySnapshots {
             let allSubs = subscriptionStore.allSubscriptions()
@@ -378,10 +470,11 @@ final class WorkspaceViewModel: ObservableObject {
             let hasIncomplete = allSubs.contains { sub in
                 globalSubscriptionResult(serverKey: sub.serverKey, resultID: sub.id)?.hasIncompleteWarning == true
             }
-            let serverKeys = Set(allSubs.map(\.serverKey))
-            let oldestCheck = serverKeys.map { lastGlobalSubscriptionCheckAtByServer[$0] ?? 0 }.min() ?? 0
-            if missingInSession || hasIncomplete || (CFAbsoluteTimeGetCurrent() - oldestCheck > 10.0) {
-                Task { await checkAllSubscriptionsAcrossServers(isLaunchAuto: false) }
+            if missingInSession || hasIncomplete {
+                manualGlobalSubscriptionTask?.cancel()
+                manualGlobalSubscriptionTask = Task { [weak self] in
+                    await self?.checkAllSubscriptionsAcrossServers(isLaunchAuto: false)
+                }
             }
         }
     }
@@ -480,6 +573,8 @@ final class WorkspaceViewModel: ObservableObject {
                             let otherPaneOnHost = self.connectedPaneCountOnSameHost(as: profile) > 0
                             let forceSingle = multipleAccountsOnHost || otherPaneOnHost || self.knownSingleSlotHosts.contains(hostKey)
                             let preferSeq = profile.protocolType.isFTPFamily
+                            let progressThrottle = CFAbsoluteTimeGetCurrent()
+                            let lastProgressRef = TimestampThrottleBox(initial: progressThrottle - 1.0)
                             let scanTask = Task<[SubscribedFolderCheckResult], Never> { [weak self] in
                                 let outcome = await SubscriptionScanner.scanServer(
                                     profile: profile,
@@ -502,6 +597,7 @@ final class WorkspaceViewModel: ObservableObject {
                                     subscriptionStore: subStore,
                                     remoteIndexStore: idxStore,
                                     onProgress: { [weak self] prog in
+                                        guard lastProgressRef.shouldEmit(minInterval: 0.15) else { return }
                                         Task { @MainActor [weak self] in
                                             guard let self else { return }
                                             self.activeGlobalScanningSubID = DirectorySnapshotStore.makeKey(
@@ -528,8 +624,24 @@ final class WorkspaceViewModel: ObservableObject {
                                             } else {
                                                 list.append(completed)
                                             }
-                                            self.globalSubscriptionResultsByServer[serverKey] = list
+                                            WorkspaceRegistry.shared.broadcastGlobalSubscriptionResults(serverKey: serverKey, results: list)
                                             self.subscriptionRevision &+= 1
+                                        }
+                                    },
+                                    onWorkersChanged: { [weak self] liveWorkers in
+                                        await MainActor.run { [weak self] in
+                                            guard let self else { return }
+                                            if liveWorkers.isEmpty {
+                                                self.inFlightGlobalScanWorkersByServer.removeValue(forKey: serverKey)
+                                            } else {
+                                                self.inFlightGlobalScanWorkersByServer[serverKey] = liveWorkers
+                                            }
+                                        }
+                                    },
+                                    isCancelled: { [weak self] in
+                                        if Task.isCancelled { return true }
+                                        return await MainActor.run { [weak self] in
+                                            self?.inFlightServerSubscriptionScan[serverKey]?.isCancelled == true
                                         }
                                     }
                                 )
@@ -540,9 +652,12 @@ final class WorkspaceViewModel: ObservableObject {
                                 }
                                 return outcome.results
                             }
+                            self.inFlightServerScanHostKey[serverKey] = hostKey
                             self.inFlightServerSubscriptionScan[serverKey] = scanTask
                             let results = await scanTask.value
                             self.inFlightServerSubscriptionScan.removeValue(forKey: serverKey)
+                            self.inFlightGlobalScanWorkersByServer.removeValue(forKey: serverKey)
+                            self.inFlightServerScanHostKey.removeValue(forKey: serverKey)
                             hostResults.append((serverKey, results))
                         }
                     }
@@ -552,15 +667,30 @@ final class WorkspaceViewModel: ObservableObject {
 
             for await hostBatch in group {
                 for (serverKey, serverResults) in hostBatch {
-                    lastGlobalSubscriptionCheckAtByServer[serverKey] = CFAbsoluteTimeGetCurrent()
-                    globalSubscriptionResultsByServer[serverKey] = serverResults
-                    if let openPane = connectedPane(forServerKey: serverKey), !serverResults.isEmpty {
-                        openPane.applyExternalSubscriptionResults(serverResults)
+                    guard !serverResults.isEmpty else { continue }
+                    var mergedByID: [String: SubscribedFolderCheckResult] = [:]
+                    for existing in globalSubscriptionResultsByServer[serverKey] ?? [] {
+                        mergedByID[existing.id] = existing
                     }
-                    totalChecked += serverResults.count
-                    totalChangedFolders += serverResults.filter(\.hasChanges).count
-                    totalIncompleteFolders += serverResults.filter(\.hasIncompleteWarning).count
-                    totalScannedDirs += serverResults.reduce(0) { $0 + $1.scannedDirectoryCount }
+                    for r in serverResults {
+                        mergedByID[r.id] = r
+                    }
+                    let expectedSubs = subscriptionStore.subscriptions(for: serverKey)
+                    let mergedList: [SubscribedFolderCheckResult] = expectedSubs.isEmpty
+                        ? Array(mergedByID.values)
+                        : expectedSubs.compactMap { mergedByID[$0.id] }
+                    WorkspaceRegistry.shared.broadcastGlobalSubscriptionResults(serverKey: serverKey, results: mergedList)
+                    let allComplete = !expectedSubs.isEmpty && mergedList.count == expectedSubs.count && mergedList.allSatisfy(\.isComplete)
+                    if allComplete || serverResults.count == expectedSubs.count {
+                        lastGlobalSubscriptionCheckAtByServer[serverKey] = CFAbsoluteTimeGetCurrent()
+                    }
+                    if let openPane = connectedPane(forServerKey: serverKey), !mergedList.isEmpty {
+                        openPane.applyExternalSubscriptionResults(mergedList)
+                    }
+                    totalChecked += mergedList.count
+                    totalChangedFolders += mergedList.filter(\.hasChanges).count
+                    totalIncompleteFolders += mergedList.filter(\.hasIncompleteWarning).count
+                    totalScannedDirs += mergedList.reduce(0) { $0 + $1.scannedDirectoryCount }
                     subscriptionRevision &+= 1
                 }
             }
@@ -576,6 +706,8 @@ final class WorkspaceViewModel: ObservableObject {
                 // Always report explicitly when all subscriptions are verified clean, even on launch!
                 showToast(settings.tf("sub.toastLaunchAllCleanVerified", totalChecked, totalScannedDirs))
             }
+        } else {
+            showGlobalSubscriptionBanner = false
         }
     }
 
@@ -589,8 +721,9 @@ final class WorkspaceViewModel: ObservableObject {
               let idx = list.firstIndex(where: { $0.id == resultID }) else { return }
         let target = list[idx]
         for (path, items) in target.rawScannedSnapshots {
-            _ = snapshotStore.acknowledge(serverKey: serverKey, path: path, currentItems: items)
+            _ = snapshotStore.acknowledge(serverKey: serverKey, path: path, currentItems: items, persist: false)
         }
+        snapshotStore.flushAsync()
         subscriptionStore.updateCheckMetadata(
             serverKey: serverKey,
             path: target.subscription.path,
@@ -599,10 +732,16 @@ final class WorkspaceViewModel: ObservableObject {
             persist: true
         )
         list[idx].subpathDiffs = []
-        list[idx].errorMessage = nil
+        if target.isComplete {
+            list[idx].errorMessage = nil
+            list[idx].failedPaths = []
+            list[idx].isTruncated = false
+        }
+        list[idx].isAcknowledged = true
         list[idx].subscription.lastChangeCount = 0
-        globalSubscriptionResultsByServer[serverKey] = list
+        WorkspaceRegistry.shared.broadcastGlobalSubscriptionResults(serverKey: serverKey, results: list)
         subscriptionRevision &+= 1
+        NotificationCenter.default.post(name: .yuanFTPSubscriptionsDidChange, object: nil)
         if showToast {
             self.showToast(settings.t("vm.baselineSaved"))
         }
@@ -785,8 +924,10 @@ final class WorkspaceViewModel: ObservableObject {
         self.activeLocalPaneID = restored[0].id
         self.globalLocalTargetPaneID = restored[0].id
         self.profiles = profileStore.loadProfiles()
-        self.transfers = historyStore.loadTransfers()
-        self.logs = historyStore.loadLogs()
+        WorkspaceRegistry.shared.ensureSharedHistoryLoaded(from: historyStore)
+        self.transfers = WorkspaceRegistry.shared.sharedTransfers
+        self.logs = WorkspaceRegistry.shared.sharedLogs
+        self.globalSubscriptionResultsByServer = WorkspaceRegistry.shared.sharedGlobalSubscriptionResultsByServer
 
         let firstRemote = RemotePaneSession(workspace: self)
         self.remotePanes = [firstRemote]
@@ -820,12 +961,17 @@ final class WorkspaceViewModel: ObservableObject {
                 guard let self else { return }
                 if enabled {
                     self.userStoppedLocalIndex = false
+                    self.ensureLocalFSMonitorStarted()
                     if !self.isBuildingLocalIndex &&
                         (!self.localSearchIndexStore.isCompleted || !self.localSearchIndexStore.matchesShowHidden(self.settings.showHiddenLocalFiles)) {
                         self.startWholeMacLocalIndex(priorityRoot: self.primaryLocalDirectoryURL.standardizedFileURL.path, resume: true)
                     }
-                } else if self.isBuildingLocalIndex {
-                    self.stopLocalIndexing()
+                } else {
+                    if self.isBuildingLocalIndex {
+                        self.stopLocalIndexing()
+                    }
+                    self.localFSMonitor?.stop()
+                    self.localFSMonitor = nil
                 }
             }
         indexConcurrencySettingCancellable = Publishers.CombineLatest(
@@ -836,7 +982,10 @@ final class WorkspaceViewModel: ObservableObject {
         .debounce(for: .milliseconds(350), scheduler: DispatchQueue.main)
         .sink { [weak self] _, _ in
             guard let self else { return }
+            var restartedServers = Set<String>()
             for pane in self.remotePanes where pane.isConnected && pane.canListDirectory && pane.isBuildingRemoteIndex {
+                guard let serverKey = pane.activeProfile?.snapshotServerKey,
+                      restartedServers.insert(serverKey).inserted else { continue }
                 Task { await pane.restartActiveIndexingForConcurrencyChange() }
             }
         }
@@ -859,7 +1008,24 @@ final class WorkspaceViewModel: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.profiles = self.profileStore.loadProfiles()
+                let loaded = self.profileStore.loadProfiles()
+                self.profiles = loaded
+                if let sel = self.selectedProfileID, !loaded.contains(where: { $0.id == sel }) {
+                    self.selectedProfileID = loaded.first?.id
+                }
+                for pane in self.remotePanes {
+                    pane.syncProfileMetadataFromStore(loaded)
+                }
+            }
+        }
+        subscriptionsObserver = NotificationCenter.default.addObserver(
+            forName: .yuanFTPSubscriptionsDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.subscriptionRevision &+= 1
             }
         }
     }
@@ -870,7 +1036,9 @@ final class WorkspaceViewModel: ObservableObject {
             pane.$isConnecting.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             pane.$remotePath.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             pane.$activeProfile.map { $0?.id }.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
-            pane.$selectedRemoteIDs.map(\.count).removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            pane.$selectedRemoteIDs.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            pane.$remoteSearchQuery.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            pane.$showOnlyChanged.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             pane.$remoteItems.map(\.count).removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             pane.$isScanningSubfolders.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             pane.$isCheckingSubscriptions.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
@@ -878,6 +1046,8 @@ final class WorkspaceViewModel: ObservableObject {
             pane.$showSubscriptionCleanBanner.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             pane.$activeScanningSubscriptionID.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             pane.$folderUpdateCounts.map(\.count).removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            pane.$currentDiff.map { ($0?.path ?? "") + ":\($0?.totalChangeCount ?? 0)" }.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            pane.$isBuildingRemoteIndex.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             pane.$subscriptionResults.map { $0.filter(\.hasNotableAlert).count }.removeDuplicates().map { _ in () }.eraseToAnyPublisher()
         ])
         remotePaneCancellables[pane.id] = structuralChanges.sink { [weak self] _ in
@@ -885,23 +1055,21 @@ final class WorkspaceViewModel: ObservableObject {
         }
     }
 
-    private func startLocalIndexPersistenceAndMonitor() {
+    private func ensureLocalFSMonitorStarted() {
+        guard localFSMonitor == nil else { return }
         let store = localSearchIndexStore
-        let priorityPath = primaryLocalDirectoryURL.standardizedFileURL.path
-
         let monitor = LocalFileSystemMonitor { [weak self] changedPaths in
-            let didMutate = store.applyFilesystemChanges(paths: changedPaths, showHidden: AppSettings.shared.showHiddenLocalFiles)
+            let showHidden = AppSettings.shared.threadSafeShowHiddenLocalFiles
+            let didMutate = store.applyFilesystemChanges(paths: changedPaths, showHidden: showHidden)
+            let standardizedChanged = Set(changedPaths.map { ($0 as NSString).standardizingPath })
+            let standardizedParents = Set(standardizedChanged.map { ($0 as NSString).deletingLastPathComponent })
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if didMutate {
                     self.globalLocalSearchScannedCount = store.entryCount
                 }
-                let openDirs = self.localPanes.map { $0.directoryURL.standardizedFileURL.path }
-                let touchesOpenPane = changedPaths.contains { raw in
-                    let p = URL(fileURLWithPath: raw).standardizedFileURL.path
-                    let parent = (p as NSString).deletingLastPathComponent
-                    return openDirs.contains(p) || openDirs.contains(parent)
-                }
+                let openDirs = self.localPanes.map { ($0.directoryURL.path as NSString).standardizingPath }
+                let touchesOpenPane = openDirs.contains { standardizedChanged.contains($0) || standardizedParents.contains($0) }
                 if touchesOpenPane {
                     self.scheduleRefreshAllLocalPanes(delayMs: 120)
                 }
@@ -915,29 +1083,39 @@ final class WorkspaceViewModel: ObservableObject {
         let extraRoots = localPanes.map { $0.directoryURL.standardizedFileURL.path }
         monitor.start(extraRoots: extraRoots)
         localFSMonitor = monitor
+    }
+
+    private func startLocalIndexPersistenceAndMonitor() {
+        let store = localSearchIndexStore
+        let priorityPath = primaryLocalDirectoryURL.standardizedFileURL.path
+
         for pane in localPanes {
             watchLocalPaneDirectory(id: pane.id, url: pane.directoryURL)
         }
 
-        // Load zero-copy mmap binary cache immediately (<1 ms); only auto-crawl if the dedicated toggle is ON.
+        // Default-off privacy & memory discipline: do NOT start whole-Mac FSEvents or eagerly mmap
+        // the 50MB+ local index on launch when `autoBuildLocalSearchIndex` is OFF.
+        guard settings.autoBuildLocalSearchIndex else { return }
+
+        ensureLocalFSMonitorStarted()
         Task { [weak self] in
             let loaded = await Task.detached(priority: .userInitiated) {
                 store.loadFromDiskIfNeeded()
             }.value
-            guard let self else { return }
+            guard let self, self.settings.autoBuildLocalSearchIndex else { return }
             if loaded {
                 self.globalLocalSearchScannedCount = store.entryCount
                 if store.isCompleted && store.matchesShowHidden(self.settings.showHiddenLocalFiles) {
                     self.globalLocalSearchCompleted = true
                     self.globalLocalSearchProgress = 1.0
                 }
-                if self.settings.autoBuildLocalSearchIndex && !self.isBuildingLocalIndex && !self.userStoppedLocalIndex {
+                if !self.isBuildingLocalIndex && !self.userStoppedLocalIndex {
                     let staleSeconds = store.lastUpdatedAt.map { Date().timeIntervalSince($0) } ?? .infinity
                     if staleSeconds > 86_400 || !store.isCompleted || !store.matchesShowHidden(self.settings.showHiddenLocalFiles) {
                         self.startWholeMacLocalIndex(priorityRoot: priorityPath, resume: false, isSilentRefresh: true)
                     }
                 }
-            } else if self.settings.autoBuildLocalSearchIndex && !self.isBuildingLocalIndex && !self.userStoppedLocalIndex {
+            } else if !self.isBuildingLocalIndex && !self.userStoppedLocalIndex {
                 self.startWholeMacLocalIndex(priorityRoot: priorityPath, resume: true, isSilentRefresh: false)
             }
         }
@@ -973,7 +1151,7 @@ final class WorkspaceViewModel: ObservableObject {
         let store = localSearchIndexStore
         src.setEventHandler { [weak self] in
             guard let self else { return }
-            let didMutate = store.reconcileDirectory(dirPath, showHidden: AppSettings.shared.showHiddenLocalFiles)
+            let didMutate = store.reconcileDirectory(dirPath, showHidden: AppSettings.shared.threadSafeShowHiddenLocalFiles)
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if didMutate {
@@ -996,6 +1174,8 @@ final class WorkspaceViewModel: ObservableObject {
     }
 
     func cleanupForWindowClose() async {
+        guard !hasCleanedUpForClose else { return }
+        hasCleanedUpForClose = true
         stopAllLocalPaneWatchers()
         localFSMonitor?.stop()
         localFSMonitor = nil
@@ -1007,7 +1187,9 @@ final class WorkspaceViewModel: ObservableObject {
         indexConcurrencySettingCancellable = nil
         localRefreshCoalesceTask?.cancel()
         localRefreshCoalesceTask = nil
-        localIndexCancelFlag.cancel()
+        if isBuildingLocalIndex {
+            localIndexCancelFlag.cancel()
+        }
         localIndexTask?.cancel()
         localIndexTask = nil
         for (_, task) in localSizeTasks {
@@ -1018,6 +1200,15 @@ final class WorkspaceViewModel: ObservableObject {
         globalLocalSearchTask = nil
         launchSubscriptionTask?.cancel()
         launchSubscriptionTask = nil
+        manualGlobalSubscriptionTask?.cancel()
+        manualGlobalSubscriptionTask = nil
+        let scanTasks = Array(inFlightServerSubscriptionScan.values)
+        inFlightServerSubscriptionScan.removeAll()
+        let scanWorkers = inFlightGlobalScanWorkersByServer.values.flatMap { $0 }
+        inFlightGlobalScanWorkersByServer.removeAll()
+        inFlightServerScanHostKey.removeAll()
+        for t in scanTasks { t.cancel() }
+        for w in scanWorkers { await w.disconnect() }
         let store = localSearchIndexStore
         await Task.detached(priority: .utility) {
             store.flushIfDirty()
@@ -1025,6 +1216,10 @@ final class WorkspaceViewModel: ObservableObject {
         if let observer = profilesObserver {
             NotificationCenter.default.removeObserver(observer)
             profilesObserver = nil
+        }
+        if let observer = subscriptionsObserver {
+            NotificationCenter.default.removeObserver(observer)
+            subscriptionsObserver = nil
         }
         for pane in remotePanes {
             await pane.disconnect()
@@ -1087,7 +1282,9 @@ final class WorkspaceViewModel: ObservableObject {
     func closeRemotePane(id: UUID) {
         guard remotePanes.count > 1,
               let idx = remotePanes.firstIndex(where: { $0.id == id }) else { return }
-        let removed = remotePanes.remove(at: idx)
+        let removed = remotePanes[idx]
+        removed.registerClosingSocketsForTeardown()
+        remotePanes.remove(at: idx)
         remotePaneCancellables.removeValue(forKey: id)?.cancel()
         if !remotePanes.contains(where: { $0.id == activeRemotePaneID }), let first = remotePanes.first {
             activeRemotePaneID = first.id
@@ -1126,6 +1323,9 @@ final class WorkspaceViewModel: ObservableObject {
     }
 
     func openLocalGlobalSearch(initialQuery: String = "", paneID: UUID? = nil) {
+        if !settings.showDualPane {
+            settings.showDualPane = true
+        }
         globalLocalTargetPaneID = paneID ?? activeLocalPaneID
         showLocalGlobalSearch = true
         if let p = latestLocalCrawlProgress, isBuildingLocalIndex {
@@ -1137,7 +1337,27 @@ final class WorkspaceViewModel: ObservableObject {
         if !initialQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             globalLocalSearchQuery = initialQuery
         }
-        if settings.autoBuildLocalSearchIndex &&
+        if !localSearchIndexStore.hasPartialIndex && localSearchIndexStore.cacheFileSizeBytes > 0 {
+            let store = localSearchIndexStore
+            let showHidden = settings.showHiddenLocalFiles
+            Task { [weak self] in
+                let loaded = await Task.detached(priority: .userInitiated) {
+                    store.loadFromDiskIfNeeded()
+                }.value
+                guard let self, loaded else { return }
+                self.globalLocalSearchScannedCount = store.entryCount
+                if store.isCompleted && store.matchesShowHidden(showHidden) {
+                    self.globalLocalSearchCompleted = true
+                    self.globalLocalSearchProgress = 1.0
+                    self.localIndexPaused = false
+                } else {
+                    self.localIndexPaused = store.hasPartialIndex && !store.isCompleted
+                }
+                if !self.globalLocalSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    self.triggerGlobalLocalSearch()
+                }
+            }
+        } else if settings.autoBuildLocalSearchIndex &&
             !isBuildingLocalIndex &&
             !userStoppedLocalIndex &&
             (!localSearchIndexStore.isCompleted || !localSearchIndexStore.matchesShowHidden(settings.showHiddenLocalFiles)) {
@@ -1150,6 +1370,21 @@ final class WorkspaceViewModel: ObservableObject {
 
     func connect(to profile: ConnectionProfile, secretOverride: String? = nil) async {
         await activeRemotePane.connect(to: profile, secretOverride: secretOverride)
+    }
+
+    /// Connects in the current pane if disconnected, otherwise opens an empty/new side-by-side pane
+    /// so connecting another server never unexpectedly drops an active connection.
+    func connectSmart(to profile: ConnectionProfile, secretOverride: String? = nil, initialPath: String? = nil) async {
+        if !activeRemotePane.isConnected && !activeRemotePane.isConnecting {
+            await activeRemotePane.connect(to: profile, secretOverride: secretOverride, initialPathOverride: initialPath)
+        } else if let emptyPane = remotePanes.first(where: { !$0.isConnected && !$0.isConnecting }) {
+            selectRemotePane(emptyPane.id)
+            await emptyPane.connect(to: profile, secretOverride: secretOverride, initialPathOverride: initialPath)
+        } else if remotePanes.count < 4 {
+            _ = addRemotePane(connectProfile: profile, initialPath: initialPath)
+        } else {
+            await activeRemotePane.connect(to: profile, secretOverride: secretOverride, initialPathOverride: initialPath)
+        }
     }
 
     func disconnect() async {
@@ -1198,8 +1433,26 @@ final class WorkspaceViewModel: ObservableObject {
         target.enqueueUploads(urls: urls, targetRemoteDir: targetRemoteDir)
     }
 
+    func handleRemoteDrop(sourceWindowID: UUID, sourceRemotePaneID: UUID?, items: [RemoteItem], destination: URL) {
+        guard let sourceVM = WorkspaceRegistry.shared.viewModel(for: sourceWindowID),
+              let sourcePaneID = sourceRemotePaneID,
+              let sourcePane = sourceVM.remotePane(id: sourcePaneID),
+              sourcePane.isConnected else {
+            showToast(settings.t("vm.connectFirst"))
+            return
+        }
+        sourceVM.requestDownloads(from: sourcePane, items: items, explicitDestination: destination)
+        if sourceVM.windowID != windowID {
+            showToast(settings.tf("vm.queuedDownloadTo", items.count, destination.lastPathComponent))
+            scheduleRefreshAllLocalPanes(delayMs: 400)
+        }
+    }
+
     func notifyRemoteMutation(serverKey: String?, path: String, originPaneID: UUID) {
-        guard let serverKey else { return }
+        WorkspaceRegistry.shared.broadcastRemoteMutation(serverKey: serverKey, path: path, originPaneID: originPaneID)
+    }
+
+    internal func refreshPanesMatchingRemoteMutation(serverKey: String, path: String, originPaneID: UUID) {
         let normPath = ListingParser.normalizeRemotePath(path)
         for pane in remotePanes where pane.id != originPaneID && pane.isConnected && pane.canListDirectory {
             guard pane.activeProfile?.snapshotServerKey == serverKey else { continue }
@@ -1215,6 +1468,20 @@ final class WorkspaceViewModel: ObservableObject {
         acknowledgedSubscriptionID: String?,
         originPaneID: UUID
     ) {
+        WorkspaceRegistry.shared.broadcastAcknowledgedPaths(
+            serverKey: serverKey,
+            acknowledgedItemsByPath: acknowledgedItemsByPath,
+            acknowledgedSubscriptionID: acknowledgedSubscriptionID,
+            originPaneID: originPaneID
+        )
+    }
+
+    internal func applySyncedAcknowledgement(
+        serverKey: String,
+        acknowledgedItemsByPath: [String: [RemoteItem]],
+        acknowledgedSubscriptionID: String?,
+        originPaneID: UUID
+    ) {
         for pane in remotePanes where pane.id != originPaneID && pane.isConnected {
             guard pane.activeProfile?.snapshotServerKey == serverKey else { continue }
             pane.applyExternalAcknowledgement(
@@ -1222,6 +1489,22 @@ final class WorkspaceViewModel: ObservableObject {
                 acknowledgedSubscriptionID: acknowledgedSubscriptionID
             )
         }
+    }
+
+    internal func syncTransfersFromRegistry(_ updated: [TransferTask]) {
+        self.transfers = updated
+    }
+
+    internal func syncLogsFromRegistry(_ updated: [LogEntry]) {
+        self.logs = updated
+    }
+
+    internal func syncGlobalSubscriptionResultsFromRegistry(serverKey: String, results: [SubscribedFolderCheckResult]) {
+        self.globalSubscriptionResultsByServer[serverKey] = results
+        if let openPane = connectedPane(forServerKey: serverKey) {
+            openPane.applyExternalSubscriptionResults(results)
+        }
+        self.subscriptionRevision &+= 1
     }
 
     func chooseCustomDownloadFolderAndEnqueue(items: [RemoteItem], openWhenDone: Bool = false, useMultiEndpoint: Bool? = nil, sourceRemotePaneID: UUID? = nil) {
@@ -1297,9 +1580,27 @@ final class WorkspaceViewModel: ObservableObject {
         await activeRemotePane.openPreviewOrEdit(item: item)
     }
 
-    func savePreviewAndUpload(context: PreviewEditContext, newText: String) async {
-        let target = remotePane(id: context.sourceRemotePaneID) ?? activeRemotePane
-        await target.savePreviewAndUpload(context: context, newText: newText)
+    func savePreviewAndUpload(context: PreviewEditContext, newText: String) async -> Bool {
+        let target: RemotePaneSession?
+        if let key = context.sourceServerKey {
+            if let exact = remotePane(id: context.sourceRemotePaneID),
+               exact.isConnected,
+               exact.activeProfile?.snapshotServerKey == key {
+                target = exact
+            } else {
+                target = remotePanes.first(where: { $0.isConnected && $0.activeProfile?.snapshotServerKey == key })
+            }
+            guard let target else {
+                showToast(settings.t("vm.retryRequiresOriginalServer"))
+                return false
+            }
+            return await target.savePreviewAndUpload(context: context, newText: newText)
+        }
+        guard let fallback = remotePane(id: context.sourceRemotePaneID) ?? (activeRemotePane.isConnected ? activeRemotePane : nil) else {
+            showToast(settings.t("vm.connectFirst"))
+            return false
+        }
+        return await fallback.savePreviewAndUpload(context: context, newText: newText)
     }
 
     func chooseLocalFilesToUpload() {
@@ -1316,6 +1617,7 @@ final class WorkspaceViewModel: ObservableObject {
     // MARK: - Profile Management
 
     func presentNewConnection(defaultProtocol: ProtocolType = .ftp, targetPaneID: UUID? = nil) {
+        pendingConnectionTargetPaneID = targetPaneID
         if let targetPaneID {
             selectRemotePane(targetPaneID)
         }
@@ -1335,6 +1637,7 @@ final class WorkspaceViewModel: ObservableObject {
     }
 
     func presentEditProfile(_ profile: ConnectionProfile) {
+        pendingConnectionTargetPaneID = nil
         editingProfile = profile
         editingProfileSecret = vault.getSecret(for: profile.id.uuidString) ?? ""
         showConnectionSheet = true
@@ -1353,9 +1656,17 @@ final class WorkspaceViewModel: ObservableObject {
         profileStore.saveProfiles(profiles)
         vault.setSecret(secret, for: updated.id.uuidString)
         NotificationCenter.default.post(name: .yuanFTPProfilesDidChange, object: nil)
+        let explicitTargetPaneID = pendingConnectionTargetPaneID
+        pendingConnectionTargetPaneID = nil
         showConnectionSheet = false
         if connectNow {
-            Task { await activeRemotePane.connect(to: updated, secretOverride: secret) }
+            if let explicitTargetPaneID, let target = remotePane(id: explicitTargetPaneID) {
+                Task { await target.connect(to: updated, secretOverride: secret) }
+            } else if activeRemotePane.isConnected && activeRemotePane.activeProfile?.id != updated.id {
+                Task { await connectSmart(to: updated, secretOverride: secret) }
+            } else {
+                Task { await activeRemotePane.connect(to: updated, secretOverride: secret) }
+            }
         }
     }
 
@@ -1461,6 +1772,9 @@ final class WorkspaceViewModel: ObservableObject {
         localPanes.remove(at: removedIndex)
         if !localPanes.contains(where: { $0.id == activeLocalPaneID }), let first = localPanes.first {
             activeLocalPaneID = first.id
+        }
+        if globalLocalTargetPaneID == id {
+            globalLocalTargetPaneID = activeLocalPaneID
         }
         settings.multiPaneDownloadTarget = AppSettings.adjustedDownloadTarget(
             currentTarget: settings.multiPaneDownloadTarget,
@@ -1570,6 +1884,8 @@ final class WorkspaceViewModel: ObservableObject {
 
     private func scheduleLocalFolderSizeCalculation(paneID: UUID, targets: [(url: URL, mtime: Date?)], markCalculating: Bool) {
         localSizeTasks[paneID]?.cancel()
+        let myGen = (localSizeGeneration[paneID] ?? 0) &+ 1
+        localSizeGeneration[paneID] = myGen
         let limited = Array(targets.prefix(100))
         let limitedPaths = Set(limited.map { $0.url.standardizedFileURL.path })
         if markCalculating, let idx = localPanes.firstIndex(where: { $0.id == paneID }) {
@@ -1585,15 +1901,17 @@ final class WorkspaceViewModel: ObservableObject {
             guard let self else { return }
             defer {
                 store.flushAsync()
-                if markCalculating, let idx = self.localPanes.firstIndex(where: { $0.id == paneID }) {
-                    for itemIdx in self.localPanes[idx].items.indices {
-                        if limitedPaths.contains(self.localPanes[idx].items[itemIdx].url.standardizedFileURL.path),
-                           self.localPanes[idx].items[itemIdx].isCalculatingSize {
-                            self.localPanes[idx].items[itemIdx].isCalculatingSize = false
+                if self.localSizeGeneration[paneID] == myGen {
+                    if markCalculating, let idx = self.localPanes.firstIndex(where: { $0.id == paneID }) {
+                        for itemIdx in self.localPanes[idx].items.indices {
+                            if limitedPaths.contains(self.localPanes[idx].items[itemIdx].url.standardizedFileURL.path),
+                               self.localPanes[idx].items[itemIdx].isCalculatingSize {
+                                self.localPanes[idx].items[itemIdx].isCalculatingSize = false
+                            }
                         }
                     }
+                    self.localSizeTasks.removeValue(forKey: paneID)
                 }
-                self.localSizeTasks.removeValue(forKey: paneID)
             }
             for target in limited {
                 if Task.isCancelled { return }
@@ -1642,6 +1960,7 @@ final class WorkspaceViewModel: ObservableObject {
     func stopLocalIndexing() {
         userStoppedLocalIndex = true
         localIndexCancelFlag.cancel()
+        WorkspaceRegistry.shared.activeLocalIndexCancelFlag?.cancel()
         localIndexTask?.cancel()
         localIndexTask = nil
         isBuildingLocalIndex = false
@@ -1666,14 +1985,29 @@ final class WorkspaceViewModel: ObservableObject {
         userStoppedLocalIndex = false
         localIndexPaused = false
         localIndexCancelFlag.cancel()
+        let prevTask = WorkspaceRegistry.shared.activeLocalIndexTask ?? localIndexTask
+        WorkspaceRegistry.shared.activeLocalIndexCancelFlag?.cancel()
+        WorkspaceRegistry.shared.activeLocalIndexCancelFlag = nil
+        WorkspaceRegistry.shared.isLocalIndexBuildActive = false
+        WorkspaceRegistry.shared.isLocalIndexSilentRefreshing = false
         localIndexTask?.cancel()
         localIndexTask = nil
-        localSearchIndexStore.clear(removeDiskCache: false)
+        isBuildingLocalIndex = false
+        let targetPath = targetLocalPaneForGlobalSearch()?.directoryURL.standardizedFileURL.path
         globalLocalSearchCompleted = false
         globalLocalSearchProgress = 0.02
         globalLocalSearchScannedCount = 0
-        let targetURL = targetLocalPaneForGlobalSearch()?.directoryURL.standardizedFileURL
-        startWholeMacLocalIndex(priorityRoot: targetURL?.path, resume: false)
+        if let prevTask {
+            Task { @MainActor [weak self] in
+                await prevTask.value
+                guard let self, !self.userStoppedLocalIndex else { return }
+                self.localSearchIndexStore.clear(removeDiskCache: false)
+                self.startWholeMacLocalIndex(priorityRoot: targetPath, resume: false)
+            }
+        } else {
+            localSearchIndexStore.clear(removeDiskCache: false)
+            startWholeMacLocalIndex(priorityRoot: targetPath, resume: false)
+        }
     }
 
     func resumeLocalSearchIndex() {
@@ -1684,7 +2018,7 @@ final class WorkspaceViewModel: ObservableObject {
     }
 
     private func startWholeMacLocalIndex(priorityRoot: String?, resume: Bool, isSilentRefresh: Bool = false) {
-        if isBuildingLocalIndex { return }
+        if isBuildingLocalIndex || WorkspaceRegistry.shared.isLocalIndexBuildActive || WorkspaceRegistry.shared.isLocalIndexSilentRefreshing { return }
         let showHidden = settings.showHiddenLocalFiles
         if !isSilentRefresh {
             if !resume || !localSearchIndexStore.matchesShowHidden(showHidden) {
@@ -1705,18 +2039,23 @@ final class WorkspaceViewModel: ObservableObject {
 
         let flag = CancelFlag()
         localIndexCancelFlag = flag
-        if !isSilentRefresh {
+        WorkspaceRegistry.shared.activeLocalIndexCancelFlag = flag
+        if isSilentRefresh {
+            WorkspaceRegistry.shared.isLocalIndexSilentRefreshing = true
+        } else {
+            WorkspaceRegistry.shared.isLocalIndexBuildActive = true
             isBuildingLocalIndex = true
             localIndexPaused = false
             globalLocalSearchCompleted = false
             if globalLocalSearchProgress < 0.02 {
                 globalLocalSearchProgress = 0.02
             }
+            WorkspaceRegistry.shared.liveLocalIndexProgress = (globalLocalSearchScannedCount, globalLocalSearchProgress)
         }
         let store = localSearchIndexStore
         var lastResearchTime = CFAbsoluteTimeGetCurrent()
 
-        localIndexTask = Task { [weak self] in
+        let newTask = Task { [weak self] in
             let report: @Sendable (LocalCrawlProgress) -> Void = { [weak self] prog in
                 Task { @MainActor in
                     guard let self, !flag.isCancelled else { return }
@@ -1732,6 +2071,7 @@ final class WorkspaceViewModel: ObservableObject {
                         return
                     }
                     self.latestLocalCrawlProgress = prog
+                    WorkspaceRegistry.shared.liveLocalIndexProgress = (prog.scannedCount, prog.progress)
                     if !self.showLocalGlobalSearch && !prog.isCompleted {
                         return
                     }
@@ -1771,6 +2111,13 @@ final class WorkspaceViewModel: ObservableObject {
                 )
             }.value
 
+            if WorkspaceRegistry.shared.activeLocalIndexCancelFlag === flag {
+                WorkspaceRegistry.shared.activeLocalIndexCancelFlag = nil
+                WorkspaceRegistry.shared.activeLocalIndexTask = nil
+                WorkspaceRegistry.shared.liveLocalIndexProgress = nil
+                WorkspaceRegistry.shared.isLocalIndexBuildActive = false
+                WorkspaceRegistry.shared.isLocalIndexSilentRefreshing = false
+            }
             guard let self else { return }
             if !isSilentRefresh {
                 if flag.isCancelled {
@@ -1787,6 +2134,8 @@ final class WorkspaceViewModel: ObservableObject {
             }
             self.localIndexTask = nil
         }
+        localIndexTask = newTask
+        WorkspaceRegistry.shared.activeLocalIndexTask = newTask
     }
 
     func triggerGlobalLocalSearch(forceRebuildCache: Bool = false) {
@@ -1838,9 +2187,13 @@ final class WorkspaceViewModel: ObservableObject {
         let store = localSearchIndexStore
         let sizeStore = localFolderSizeStore
 
+        localSearchGeneration &+= 1
+        let myGen = localSearchGeneration
         isSearchingGlobalLocal = true
-        Task { [weak self] in
+        globalLocalSearchTask?.cancel()
+        globalLocalSearchTask = Task { [weak self] in
             let hits = await Task.detached(priority: .userInitiated) { () -> [LocalFileItem] in
+                _ = store.loadFromDiskIfNeeded()
                 let rawHits = store.search(
                     query: query,
                     preferredRoot: dirURL.path,
@@ -1887,6 +2240,7 @@ final class WorkspaceViewModel: ObservableObject {
             }.value
 
             guard let self else { return }
+            guard !Task.isCancelled, self.localSearchGeneration == myGen else { return }
             let stillSameQuery = self.globalLocalSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == query
             guard stillSameQuery else { return }
             self.globalLocalSearchResults = hits
@@ -1894,10 +2248,11 @@ final class WorkspaceViewModel: ObservableObject {
         }
     }
 
-    func navigateLocalPane(id: UUID, to url: URL, selectFileURL: URL? = nil, recordHistory: Bool = true) {
-        guard let idx = localPanes.firstIndex(where: { $0.id == id }) else { return }
+    @discardableResult
+    func navigateLocalPane(id: UUID, to url: URL, selectFileURL: URL? = nil, recordHistory: Bool = true) -> Bool {
+        guard let idx = localPanes.firstIndex(where: { $0.id == id }) else { return false }
         var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { return }
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { return false }
         let standardized = url.standardizedFileURL
         let previousURL = localPanes[idx].directoryURL
         if recordHistory && standardized != previousURL {
@@ -1921,22 +2276,27 @@ final class WorkspaceViewModel: ObservableObject {
         }
         settings.recordRecentLocalDirectory(standardized.path)
         persistLocalPanes()
+        return true
     }
 
     func navigateLocalPaneBack(id: UUID) {
         guard let idx = localPanes.firstIndex(where: { $0.id == id }),
-              let prev = localPanes[idx].backHistory.popLast() else { return }
+              let prev = localPanes[idx].backHistory.last else { return }
         let current = localPanes[idx].directoryURL
-        localPanes[idx].forwardHistory.append(current)
-        navigateLocalPane(id: id, to: prev, recordHistory: false)
+        guard navigateLocalPane(id: id, to: prev, recordHistory: false),
+              let updatedIdx = localPanes.firstIndex(where: { $0.id == id }) else { return }
+        _ = localPanes[updatedIdx].backHistory.popLast()
+        localPanes[updatedIdx].forwardHistory.append(current)
     }
 
     func navigateLocalPaneForward(id: UUID) {
         guard let idx = localPanes.firstIndex(where: { $0.id == id }),
-              let next = localPanes[idx].forwardHistory.popLast() else { return }
+              let next = localPanes[idx].forwardHistory.last else { return }
         let current = localPanes[idx].directoryURL
-        localPanes[idx].backHistory.append(current)
-        navigateLocalPane(id: id, to: next, recordHistory: false)
+        guard navigateLocalPane(id: id, to: next, recordHistory: false),
+              let updatedIdx = localPanes.firstIndex(where: { $0.id == id }) else { return }
+        _ = localPanes[updatedIdx].forwardHistory.popLast()
+        localPanes[updatedIdx].backHistory.append(current)
     }
 
     func submitLocalPathInput(id: UUID) {
@@ -2013,10 +2373,16 @@ final class WorkspaceViewModel: ObservableObject {
 
     func retryTransfer(_ task: TransferTask) {
         let targetPane: RemotePaneSession?
-        if let key = task.sourceServerKey,
-           let matched = remotePanes.first(where: { $0.isConnected && $0.activeProfile?.snapshotServerKey == key }) {
-            targetPane = matched
-        } else if activeRemotePane.isConnected {
+        if let key = task.sourceServerKey {
+            targetPane = remotePanes.first(where: { $0.isConnected && $0.activeProfile?.snapshotServerKey == key })
+            guard let targetPane else {
+                showToast(settings.t("vm.retryRequiresOriginalServer"))
+                return
+            }
+            targetPane.retryTransfer(task)
+            return
+        }
+        if activeRemotePane.isConnected {
             targetPane = activeRemotePane
         } else {
             targetPane = remotePanes.first(where: \.isConnected)
@@ -2029,21 +2395,27 @@ final class WorkspaceViewModel: ObservableObject {
     }
 
     func clearCompletedTransfers() {
-        transfers.removeAll { $0.status == .completed || $0.status == .skipped || $0.status == .cancelled }
+        var list = WorkspaceRegistry.shared.sharedTransfers
+        list.removeAll { $0.status == .completed || $0.status == .skipped || $0.status == .cancelled }
+        WorkspaceRegistry.shared.setSharedTransfers(list)
         persistTransfers()
     }
 
     func clearAllTransfers() {
-        transfers.removeAll { $0.status != .running && $0.status != .queued }
+        var list = WorkspaceRegistry.shared.sharedTransfers
+        list.removeAll { $0.status != .running && $0.status != .queued }
+        WorkspaceRegistry.shared.setSharedTransfers(list)
         persistTransfers()
     }
 
     func deleteTransfer(_ id: UUID) {
-        if let task = transfers.first(where: { $0.id == id }),
+        if let task = WorkspaceRegistry.shared.sharedTransfers.first(where: { $0.id == id }),
            task.status == .running || task.status == .queued {
             cancelTransfer(id)
         }
-        transfers.removeAll { $0.id == id }
+        var list = WorkspaceRegistry.shared.sharedTransfers
+        list.removeAll { $0.id == id }
+        WorkspaceRegistry.shared.setSharedTransfers(list)
         persistTransfers()
     }
 
@@ -2053,28 +2425,32 @@ final class WorkspaceViewModel: ObservableObject {
         logFlushTask?.cancel()
         logFlushTask = nil
         pendingLogs.removeAll()
-        logs.removeAll()
+        WorkspaceRegistry.shared.setSharedLogs([])
         historyStore.clearLogs()
     }
 
     func deleteLog(_ id: UUID) {
         flushPendingLogs()
-        logs.removeAll { $0.id == id }
+        var list = WorkspaceRegistry.shared.sharedLogs
+        list.removeAll { $0.id == id }
+        WorkspaceRegistry.shared.setSharedLogs(list)
         scheduleSaveLogs()
     }
 
     // MARK: - Internal Persistence & Feedback Helpers
 
     internal func insertTransfer(_ task: TransferTask) {
-        transfers.insert(task, at: 0)
-        if transfers.count > TransferHistoryStore.maxTransfers {
-            transfers.removeLast(transfers.count - TransferHistoryStore.maxTransfers)
+        var list = WorkspaceRegistry.shared.sharedTransfers
+        list.insert(task, at: 0)
+        if list.count > TransferHistoryStore.maxTransfers {
+            list.removeLast(list.count - TransferHistoryStore.maxTransfers)
         }
+        WorkspaceRegistry.shared.setSharedTransfers(list)
         persistTransfers()
     }
 
     internal func persistTransfers() {
-        historyStore.saveTransfers(transfers)
+        historyStore.saveTransfers(WorkspaceRegistry.shared.sharedTransfers)
     }
 
     private func scheduleSaveLogs() {
@@ -2082,7 +2458,7 @@ final class WorkspaceViewModel: ObservableObject {
         logSaveWorkItem = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(400))
             guard let self, !Task.isCancelled else { return }
-            self.historyStore.saveLogs(self.logs)
+            self.historyStore.saveLogs(WorkspaceRegistry.shared.sharedLogs)
         }
     }
 
@@ -2090,19 +2466,21 @@ final class WorkspaceViewModel: ObservableObject {
         logFlushTask?.cancel()
         logFlushTask = nil
         guard !pendingLogs.isEmpty else { return }
-        logs.append(contentsOf: pendingLogs)
+        var list = WorkspaceRegistry.shared.sharedLogs
+        list.append(contentsOf: pendingLogs)
         pendingLogs.removeAll(keepingCapacity: true)
-        if logs.count > TransferHistoryStore.maxLogs {
-            logs.removeFirst(logs.count - TransferHistoryStore.maxLogs)
+        if list.count > TransferHistoryStore.maxLogs {
+            list.removeFirst(list.count - TransferHistoryStore.maxLogs)
         }
+        WorkspaceRegistry.shared.setSharedLogs(list)
     }
 
     internal func flushHistoryPersistence() {
         flushPendingLogs()
         logSaveWorkItem?.cancel()
         logSaveWorkItem = nil
-        historyStore.saveTransfers(transfers)
-        historyStore.saveLogs(logs)
+        historyStore.saveTransfers(WorkspaceRegistry.shared.sharedTransfers)
+        historyStore.saveLogs(WorkspaceRegistry.shared.sharedLogs)
     }
 
     func appendLog(_ direction: LogDirection, _ message: String) {
@@ -2123,8 +2501,10 @@ final class WorkspaceViewModel: ObservableObject {
     }
 
     internal func updateTask(_ id: UUID, _ mutate: (inout TransferTask) -> Void) {
-        if let idx = transfers.firstIndex(where: { $0.id == id }) {
-            mutate(&transfers[idx])
+        var list = WorkspaceRegistry.shared.sharedTransfers
+        if let idx = list.firstIndex(where: { $0.id == id }) {
+            mutate(&list[idx])
+            WorkspaceRegistry.shared.setSharedTransfers(list)
         }
     }
 

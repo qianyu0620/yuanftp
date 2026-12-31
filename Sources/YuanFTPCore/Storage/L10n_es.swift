@@ -403,7 +403,11 @@ extension L10n {
         "remote.newPane.help": "Añadir un panel de conexión remota en paralelo",
         "remote.closePane": "Cerrar este panel remoto",
         "remote.switchServer": "Cambiar o conectar marcador",
+        "sidebar.connectInCurrentPane": "Conectar en el panel actual",
         "sidebar.openInNewPane": "Conectar en nuevo panel en paralelo",
+        "remote.openFolderInNewPane": "Abrir carpeta en nuevo panel",
+        "remote.openInNewWindow": "Abrir conexión actual en nueva ventana",
+        "remote.sharedConnectionToast": "El servidor limita conexiones simultáneas; compartiendo la sesión activa",
         "search.remoteInlineTitle": "Búsqueda global remota",
         "search.localInlineTitle": "Búsqueda global local",
         "search.closePane": "Cerrar panel de búsqueda global",
@@ -490,6 +494,8 @@ extension L10n {
         "settings.section.localIndex": "Índice local y caché",
         "settings.autoBuildLocalIndex": "Crear y cachear índice local en segundo plano automáticamente",
         "settings.autoBuildLocalIndex.hint": "Usa getattrlistbulk paralelo de baja prioridad, caché binaria mmap sin copia (local_index_v4.bin) y sincronización FSEvents sin bloquear la interfaz.",
+        "settings.autoIndexOnConnect.hoverHelp": "Desactivado por defecto. Al activarlo, lee la estructura de carpetas remotas en segundo plano al conectar, usando memoria RAM adicional y conexiones en segundo plano. Cede prioridad automáticamente al uso en primer plano.",
+        "settings.autoBuildLocalIndex.hoverHelp": "Desactivado por defecto. Requiere permisos de lectura en carpetas locales (macOS puede solicitar acceso a Escritorio, Documentos, Descargas, etc.) y ocupa memoria RAM y un poco de espacio en disco mientras indexa en segundo plano.",
         "settings.localIndex.statusReady": "%d elementos en caché · %@ · Actualizado %@",
         "settings.localIndex.statusBuilding": "Indexando en segundo plano · %d escaneados (%d%%)",
         "settings.localIndex.statusEmpty": "Aún no hay caché de índice local",
@@ -530,6 +536,13 @@ extension L10n {
         "sub.errConnectLimited": "Conexión limitada por el servidor — se reintentará secuencialmente cuando esté libre",
         "sub.rowScanningLive": "Analizando subcarpetas (%d carpeta(s)) · Actual: %@",
         "sub.rowQueuedWaiting": "En cola (iniciará al terminar por completo la carpeta anterior)",
-        "sub.bannerViewList": "Ver lista"
+        "sub.bannerViewList": "Ver lista",
+        "search.globalBadge": "G",
+        "drawer.collapse": "Contraer panel de transferencia",
+        "common.copy": "Copiar",
+        "vm.retryRequiresOriginalServer": "Vuelve a conectarte al servidor original antes de reintentar",
+        "preview.unsavedTitle": "Cambios sin guardar",
+        "preview.unsavedMessage": "Al cerrar se perderán los cambios no guardados. ¿Continuar?",
+        "preview.discard": "Descartar"
     ]
 }

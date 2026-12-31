@@ -133,9 +133,35 @@ public enum TimeCalibrator {
             testComps.hour = hour
             testComps.minute = minute
             testComps.second = second
-            if let candidate = testComps.date, candidate.timeIntervalSince(referenceDate) > 36 * 3600 {
-                // Roll back one year (standard Unix ls -l rollover behavior).
+            // Handle Feb 29 in non-leap reference years by stepping back to the previous valid leap year.
+            var backsteps = 0
+            while !testComps.isValidDate(in: cal) && backsteps < 4 {
                 year -= 1
+                testComps.year = year
+                backsteps += 1
+            }
+            if let candidate = testComps.date {
+                let diff = candidate.timeIntervalSince(referenceDate)
+                if diff > 36 * 3600 {
+                    // Roll back one year (standard Unix ls -l rollover behavior).
+                    year -= 1
+                    testComps.year = year
+                    backsteps = 0
+                    while !testComps.isValidDate(in: cal) && backsteps < 4 {
+                        year -= 1
+                        testComps.year = year
+                        backsteps += 1
+                    }
+                } else if diff < -185 * 86400 {
+                    // Forward New Year rollover for UTC+N servers (e.g. Jan 1 02:00 CST while UTC is Dec 31 18:00).
+                    var nextComps = testComps
+                    nextComps.year = year + 1
+                    if nextComps.isValidDate(in: cal),
+                       let nextCandidate = nextComps.date,
+                       nextCandidate.timeIntervalSince(referenceDate) <= 36 * 3600 {
+                        year += 1
+                    }
+                }
             }
         } else if let y = Int(thirdToken), (1970...2100).contains(y) {
             year = y

@@ -403,7 +403,11 @@ extension L10n {
         "remote.newPane.help": "並列のリモート接続ペインを追加",
         "remote.closePane": "この接続ペインを閉じる",
         "remote.switchServer": "ブックマークを切替・接続",
+        "sidebar.connectInCurrentPane": "現在のペインで接続",
         "sidebar.openInNewPane": "右側の新ペインで接続",
+        "remote.openFolderInNewPane": "新しいペインでこのフォルダを開く",
+        "remote.openInNewWindow": "現在の接続を新しいウィンドウで開く",
+        "remote.sharedConnectionToast": "サーバーの同時接続制限のため、現在の接続を共有して再利用します",
         "search.remoteInlineTitle": "リモート全体検索",
         "search.localInlineTitle": "ローカル全体検索",
         "search.closePane": "全体検索ペインを閉じる",
@@ -490,6 +494,8 @@ extension L10n {
         "settings.section.localIndex": "ローカルファイルインデックスとキャッシュ",
         "settings.autoBuildLocalIndex": "バックグラウンドでローカルインデックスを自動作成・キャッシュ",
         "settings.autoBuildLocalIndex.hint": "低優先度の並列 getattrlistbulk スキャンとゼロコピー mmap バイナリキャッシュ（local_index_v4.bin）、FSEvents 差分同期を使用し、UI やディスクを重くしません。",
+        "settings.autoIndexOnConnect.hoverHelp": "デフォルトでオフです。有効にすると接続時にリモートディレクトリ構成を読み取るため、追加の接続スロットと実行時メモリ（RAM、ディレクトリ数に応じて増加）を使用します。同時接続制限のあるサーバーでは前面操作を優先します。",
+        "settings.autoBuildLocalIndex.hoverHelp": "デフォルトでオフです。有効にするとローカルフォルダの読み取り権限が必要になり（macOS がデスクトップ・書類・ダウンロード等の許可を求める場合があります）、バックグラウンド走査とキャッシュ保持のためにメモリ（RAM）と少量のディスク容量を使用します。",
         "settings.localIndex.statusReady": "キャッシュ %d 件 · %@ · 更新 %@",
         "settings.localIndex.statusBuilding": "バックグラウンドでインデックス作成中 · %d 件スキャン (%d%%)",
         "settings.localIndex.statusEmpty": "ローカルインデックスキャッシュは未作成です",
@@ -530,6 +536,13 @@ extension L10n {
         "sub.errConnectLimited": "サーバーの同時接続制限により接続できませんでした。待機後に単一接続で再試行します",
         "sub.rowScanningLive": "サブフォルダを再帰確認中（%d ディレクトリ確認済み）· 現在：%@",
         "sub.rowQueuedWaiting": "待機中（前の購読フォルダの確認完了後に開始します）",
-        "sub.bannerViewList": "一覧を表示"
+        "sub.bannerViewList": "一覧を表示",
+        "search.globalBadge": "全",
+        "drawer.collapse": "転送パネルを閉じる",
+        "common.copy": "コピー",
+        "vm.retryRequiresOriginalServer": "再試行する前に元のサーバーへ再接続してください",
+        "preview.unsavedTitle": "未保存の変更",
+        "preview.unsavedMessage": "閉じると未保存の変更が破棄されます。よろしいですか？",
+        "preview.discard": "変更を破棄"
     ]
 }

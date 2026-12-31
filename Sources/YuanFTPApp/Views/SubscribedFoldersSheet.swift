@@ -162,7 +162,15 @@ struct SubscribedFoldersSheet: View {
 
                     if !allChangedFiles.isEmpty {
                         Button {
-                            targetPane.requestDownloads(items: allChangedFiles)
+                            let needsPrompt = vm.localPanes.count > 1 && (settings.multiPaneDownloadTarget < 0 || settings.multiPaneDownloadTarget >= vm.localPanes.count)
+                            if needsPrompt {
+                                dismiss()
+                                vm.runAfterSheetDismiss {
+                                    targetPane.requestDownloads(items: allChangedFiles)
+                                }
+                            } else {
+                                targetPane.requestDownloads(items: allChangedFiles)
+                            }
                         } label: {
                             Label(settings.tf("sub.downloadAllBtn", allChangedFiles.count), systemImage: "arrow.down.circle.fill")
                         }
@@ -185,6 +193,9 @@ struct SubscribedFoldersSheet: View {
                     }
                     return resultsByID[sub.id] == nil
                 }
+                let scanningIDs = Set(pendingOrScanningSubs.map(\.id))
+                let visibleChangedResults = changedResults.filter { !scanningIDs.contains($0.id) }
+                let visibleCleanResults = cleanResults.filter { !scanningIDs.contains($0.id) }
                 List {
                     if !pendingOrScanningSubs.isEmpty {
                         Section(settings.tf("sub.allServersSection", pendingOrScanningSubs.count)) {
@@ -203,17 +214,17 @@ struct SubscribedFoldersSheet: View {
                         }
                     }
 
-                    if !changedResults.isEmpty {
-                        Section(settings.tf("sub.changedSection", changedResults.count)) {
-                            ForEach(changedResults) { result in
+                    if !visibleChangedResults.isEmpty {
+                        Section(settings.tf("sub.changedSection", visibleChangedResults.count)) {
+                            ForEach(visibleChangedResults) { result in
                                 changedResultRow(result, targetPane: targetPane)
                             }
                         }
                     }
 
-                    if !cleanResults.isEmpty {
-                        Section(settings.tf("sub.cleanSection", cleanResults.count)) {
-                            ForEach(cleanResults) { result in
+                    if !visibleCleanResults.isEmpty {
+                        Section(settings.tf("sub.cleanSection", visibleCleanResults.count)) {
+                            ForEach(visibleCleanResults) { result in
                                 cleanResultRow(result, targetPane: targetPane)
                             }
                         }
@@ -432,14 +443,14 @@ struct SubscribedFoldersSheet: View {
                 if isAlreadyConnected {
                     Button(settings.t("subfolder.enter")) {
                         dismiss()
-                        vm.jumpToSubscribedFolder(sub)
+                        vm.runAfterSheetDismiss { vm.jumpToSubscribedFolder(sub) }
                     }
                     .controlSize(.mini)
                     .buttonStyle(.borderedProminent)
                 } else {
                     Button {
                         dismiss()
-                        vm.jumpToSubscribedFolder(sub)
+                        vm.runAfterSheetDismiss { vm.jumpToSubscribedFolder(sub) }
                     } label: {
                         Label(settings.t("sub.connectAndJump"), systemImage: "arrow.right.circle.fill")
                     }
@@ -453,12 +464,17 @@ struct SubscribedFoldersSheet: View {
                     .controlSize(.mini)
                 }
                 Button(settings.t("sub.unsubscribeFolder"), role: .destructive) {
-                    vm.subscriptionStore.unsubscribe(serverKey: sub.serverKey, path: sub.path)
-                    if var list = vm.globalSubscriptionResultsByServer[sub.serverKey] {
-                        list.removeAll { $0.id == sub.id }
-                        vm.globalSubscriptionResultsByServer[sub.serverKey] = list
+                    if let openPane = vm.connectedPane(forServerKey: sub.serverKey) {
+                        openPane.unsubscribePath(sub.path)
+                    } else {
+                        vm.subscriptionStore.unsubscribe(serverKey: sub.serverKey, path: sub.path)
+                        if var list = vm.globalSubscriptionResultsByServer[sub.serverKey] {
+                            list.removeAll { $0.id == sub.id }
+                            vm.globalSubscriptionResultsByServer[sub.serverKey] = list
+                        }
+                        vm.subscriptionRevision &+= 1
+                        NotificationCenter.default.post(name: .yuanFTPSubscriptionsDidChange, object: nil)
                     }
-                    vm.subscriptionRevision &+= 1
                 }
                 .controlSize(.mini)
             }
@@ -482,11 +498,13 @@ struct SubscribedFoldersSheet: View {
                                 Spacer()
                                 Button(settings.t("subfolder.enter")) {
                                     dismiss()
-                                    vm.jumpToRemoteServerPath(
-                                        serverKey: sub.serverKey,
-                                        serverDisplayName: sub.serverDisplayName,
-                                        path: diff.folderPath
-                                    )
+                                    vm.runAfterSheetDismiss {
+                                        vm.jumpToRemoteServerPath(
+                                            serverKey: sub.serverKey,
+                                            serverDisplayName: sub.serverDisplayName,
+                                            path: diff.folderPath
+                                        )
+                                    }
                                 }
                                 .controlSize(.mini)
                             }
@@ -538,7 +556,15 @@ struct SubscribedFoldersSheet: View {
                 let files = result.changedFiles
                 if !files.isEmpty {
                     Button(settings.tf("subfolder.downloadAll", files.count)) {
-                        targetPane.requestDownloads(items: files)
+                        let needsPrompt = vm.localPanes.count > 1 && (settings.multiPaneDownloadTarget < 0 || settings.multiPaneDownloadTarget >= vm.localPanes.count)
+                        if needsPrompt {
+                            dismiss()
+                            vm.runAfterSheetDismiss {
+                                targetPane.requestDownloads(items: files)
+                            }
+                        } else {
+                            targetPane.requestDownloads(items: files)
+                        }
                     }
                     .controlSize(.mini)
                     .buttonStyle(.borderedProminent)
@@ -628,8 +654,13 @@ struct SubscribedFoldersSheet: View {
 
     private func cleanResultRow(_ result: SubscribedFolderCheckResult, targetPane: RemotePaneSession) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: result.isFirstBaseline ? "camera.metering.spot" : "checkmark.circle.fill")
-                .foregroundStyle(result.isFirstBaseline ? Color.accentColor : Color.green)
+            if !result.isComplete {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.secondary)
+            } else {
+                Image(systemName: result.isFirstBaseline ? "camera.metering.spot" : "checkmark.circle.fill")
+                    .foregroundStyle(result.isFirstBaseline ? Color.accentColor : Color.green)
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Text(result.subscription.folderName)
                     .font(.callout.weight(.medium))
@@ -639,18 +670,30 @@ struct SubscribedFoldersSheet: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    Text("· \(settings.tf("sub.rowVerifiedStats", result.scannedDirectoryCount, result.scannedFileCount))")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                    if !result.isComplete {
+                        Text("· \(settings.tf("sub.rowIncompleteStats", result.scannedDirectoryCount, result.failedPaths.count))")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("· \(settings.tf("sub.rowVerifiedStats", result.scannedDirectoryCount, result.scannedFileCount))")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
                     Text("· \(TimeCalibrator.formatLocal(result.checkedAt))")
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }
             }
             Spacer()
-            Text(result.isFirstBaseline ? settings.t("sub.statusBaseline") : settings.t("sub.statusClean"))
-                .font(.caption.weight(.medium))
-                .foregroundStyle(result.isFirstBaseline ? Color.accentColor : Color.green)
+            if !result.isComplete {
+                Text(settings.t("remote.acknowledge"))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(result.isFirstBaseline ? settings.t("sub.statusBaseline") : settings.t("sub.statusClean"))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(result.isFirstBaseline ? Color.accentColor : Color.green)
+            }
             Button(settings.t("subfolder.enter")) {
                 dismiss()
                 Task { await targetPane.loadRemoteDirectory(path: result.subscription.path) }

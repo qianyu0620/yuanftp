@@ -20,6 +20,7 @@ struct ConnectionSheetView: View {
     @State private var isTestingConnection = false
     @State private var testResultMessage: String?
     @State private var testSucceeded = false
+    @State private var testTask: Task<Void, Never>?
     @State private var activeHelp: ActiveHelpBubble?
 
     init(vm: WorkspaceViewModel, settings: AppSettings, profile: ConnectionProfile, initialSecret: String) {
@@ -85,7 +86,10 @@ struct ConnectionSheetView: View {
                     Divider()
 
                     HStack {
-                        Button(settings.t("common.cancel")) { dismiss() }
+                        Button(settings.t("common.cancel")) {
+                            cancelConnectionTest()
+                            dismiss()
+                        }
                             .keyboardShortcut(.cancelAction)
                         Button {
                             runConnectionTest()
@@ -104,6 +108,7 @@ struct ConnectionSheetView: View {
                         Button(settings.t("conn.saveOnly")) {
                             commitAndSave(connectNow: false)
                         }
+                        .disabled(!isFormValid)
                         Button(settings.t("conn.saveAndConnect")) {
                             commitAndSave(connectNow: true)
                         }
@@ -140,6 +145,11 @@ struct ConnectionSheetView: View {
             }
             .coordinateSpace(name: "connSheet")
             .animation(.easeOut(duration: 0.12), value: activeHelp?.id)
+            .onDisappear { cancelConnectionTest() }
+            .onChange(of: draft) { _, _ in invalidateTestResult() }
+            .onChange(of: secret) { _, _ in invalidateTestResult() }
+            .onChange(of: portText) { _, _ in invalidateTestResult() }
+            .onChange(of: blockSizeText) { _, _ in invalidateTestResult() }
         }
         .frame(minWidth: 500, idealWidth: 560, maxWidth: 640, minHeight: 440, idealHeight: 540, maxHeight: 640)
     }
@@ -433,10 +443,18 @@ struct ConnectionSheetView: View {
 
     private var isFormValid: Bool {
         if draft.protocolType == .s3 {
-            return !draft.s3Endpoint.trimmingCharacters(in: .whitespaces).isEmpty ||
-                   !draft.s3Bucket.trimmingCharacters(in: .whitespaces).isEmpty
+            let ep = draft.s3Endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+            let bucket = draft.s3Bucket.trimmingCharacters(in: .whitespacesAndNewlines)
+            if bucket.contains("/") { return false }
+            return !ep.isEmpty || !bucket.isEmpty
         }
-        return !draft.host.trimmingCharacters(in: .whitespaces).isEmpty
+        let host = draft.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty else { return false }
+        let pText = portText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !pText.isEmpty {
+            guard let p = Int(pText), (1...65535).contains(p) else { return false }
+        }
+        return true
     }
 
     private func buildDraftCopy() -> ConnectionProfile {
@@ -461,29 +479,52 @@ struct ConnectionSheetView: View {
         return copy
     }
 
+    private func cancelConnectionTest() {
+        testTask?.cancel()
+        testTask = nil
+        isTestingConnection = false
+    }
+
+    private func invalidateTestResult() {
+        if isTestingConnection {
+            cancelConnectionTest()
+        }
+        testResultMessage = nil
+        testSucceeded = false
+    }
+
+    private func effectiveSecret(for profile: ConnectionProfile) -> String {
+        profile.protocolType == .s3 ? secret.trimmingCharacters(in: .whitespacesAndNewlines) : secret
+    }
+
     private func runConnectionTest() {
+        cancelConnectionTest()
         let candidate = buildDraftCopy()
-        let pwd = secret
+        let pwd = effectiveSecret(for: candidate)
         isTestingConnection = true
         testResultMessage = nil
         testSucceeded = false
-        Task {
+        testTask = Task {
             let client = RemoteClientFactory.makeClient(profile: candidate, timeoutSeconds: 10)
             do {
                 let startPath = try await client.connect(secret: pwd) { _, _ in }
                 let diag = await client.diagnostics
                 await client.disconnect()
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
                     isTestingConnection = false
                     testSucceeded = true
+                    testTask = nil
                     let banner = diag.serverBanner.isEmpty ? candidate.protocolType.shortName : diag.serverBanner
                     testResultMessage = settings.tf("conn.testSuccess", banner, startPath)
                 }
             } catch {
                 await client.disconnect()
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
                     isTestingConnection = false
                     testSucceeded = false
+                    testTask = nil
                     testResultMessage = error.localizedDescription
                 }
             }
@@ -491,8 +532,9 @@ struct ConnectionSheetView: View {
     }
 
     private func commitAndSave(connectNow: Bool) {
+        cancelConnectionTest()
         let updated = buildDraftCopy()
-        vm.saveProfile(updated, secret: secret, connectNow: connectNow)
+        vm.saveProfile(updated, secret: effectiveSecret(for: updated), connectNow: connectNow)
     }
 }
 

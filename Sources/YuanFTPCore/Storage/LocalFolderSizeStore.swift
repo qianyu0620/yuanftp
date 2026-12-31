@@ -15,12 +15,15 @@ public struct CachedLocalFolderSize: Codable, Sendable {
 /// Persists calculated total byte sizes for local directories keyed by standardized path,
 /// invalidated automatically whenever a directory's own modification timestamp changes.
 public final class LocalFolderSizeStore: @unchecked Sendable {
+    public static let shared = LocalFolderSizeStore()
     private static let maxEntries = 8_000
     private let fileURL: URL
     private let lock = NSLock()
     private let ioQueue = DispatchQueue(label: "com.yuanftp.localfoldersize.io", qos: .utility)
     private var entries: [String: CachedLocalFolderSize] = [:]
     private var isDirty = false
+    private var mutationGeneration: UInt64 = 0
+    private var persistedGeneration: UInt64 = 0
 
     public init(storageURL: URL? = nil) {
         if let storageURL {
@@ -60,6 +63,8 @@ public final class LocalFolderSizeStore: @unchecked Sendable {
         lock.lock()
         entries[key] = entry
         isDirty = true
+        mutationGeneration &+= 1
+        let gen = mutationGeneration
         if entries.count > Self.maxEntries {
             let dropCount = entries.count - Self.maxEntries + 500
             let oldestKeys = entries
@@ -71,9 +76,16 @@ public final class LocalFolderSizeStore: @unchecked Sendable {
             }
         }
         if persist {
-            saveLocked()
+            let snapshot = entries
+            let url = fileURL
+            isDirty = false
+            lock.unlock()
+            ioQueue.sync { [weak self] in
+                Self.writeIfLatest(snapshot, gen: gen, to: url, store: self)
+            }
+        } else {
+            lock.unlock()
         }
-        lock.unlock()
     }
 
     public func flushAsync() {
@@ -83,37 +95,63 @@ public final class LocalFolderSizeStore: @unchecked Sendable {
             return
         }
         let snapshot = entries
+        let gen = mutationGeneration
         isDirty = false
         let url = fileURL
         lock.unlock()
 
-        ioQueue.async {
-            Self.writeEntries(snapshot, to: url)
+        ioQueue.async { [weak self] in
+            Self.writeIfLatest(snapshot, gen: gen, to: url, store: self)
         }
     }
 
     public func flush() {
-        ioQueue.sync {}
         lock.lock()
-        guard isDirty else {
-            lock.unlock()
-            return
-        }
         let snapshot = entries
+        let gen = mutationGeneration
+        let shouldWrite = isDirty || persistedGeneration != mutationGeneration
         isDirty = false
         let url = fileURL
         lock.unlock()
 
-        Self.writeEntries(snapshot, to: url)
+        ioQueue.sync { [weak self] in
+            guard shouldWrite else { return }
+            Self.writeIfLatest(snapshot, gen: gen, to: url, store: self)
+        }
     }
 
     public func clear() {
-        ioQueue.sync {}
         lock.lock()
         entries.removeAll()
         isDirty = false
-        try? FileManager.default.removeItem(at: fileURL)
+        mutationGeneration &+= 1
+        let gen = mutationGeneration
+        let url = fileURL
         lock.unlock()
+        ioQueue.sync { [weak self] in
+            self?.lock.lock()
+            self?.persistedGeneration = max(self?.persistedGeneration ?? 0, gen)
+            self?.lock.unlock()
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    private static func writeIfLatest(
+        _ snapshot: [String: CachedLocalFolderSize],
+        gen: UInt64,
+        to fileURL: URL,
+        store: LocalFolderSizeStore?
+    ) {
+        if let store {
+            store.lock.lock()
+            if gen < store.persistedGeneration {
+                store.lock.unlock()
+                return
+            }
+            store.persistedGeneration = gen
+            store.lock.unlock()
+        }
+        writeEntries(snapshot, to: fileURL)
     }
 
     /// Recursively computes the total logical size of all regular files inside `url`
@@ -142,7 +180,8 @@ public final class LocalFolderSizeStore: @unchecked Sendable {
                 return nil
             }
             if count > maxEntries {
-                break
+                // Do not return a partial byte sum that callers would cache as exact.
+                return nil
             }
             guard let vals = try? fileURL.resourceValues(forKeys: Set(keys)) else { continue }
             if vals.isSymbolicLink == true {

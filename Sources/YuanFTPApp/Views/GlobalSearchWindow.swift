@@ -43,6 +43,10 @@ struct InlineRemoteGlobalSearchPane: View {
         }
         .onChange(of: session.id) { _, _ in
             showCompletedIndexBar = false
+            selectedRemoteIDs.removeAll()
+        }
+        .onChange(of: session.globalRemoteSearchQuery) { _, _ in
+            selectedRemoteIDs.removeAll()
         }
     }
 
@@ -265,6 +269,7 @@ struct InlineRemoteGlobalSearchPane: View {
                             .glassPill(cornerRadius: 6)
                     }
                     .buttonStyle(.plain)
+                    HoverHelpQuestionBadge(helpText: settings.t("settings.autoIndexOnConnect.hoverHelp"))
                 }
             }
 
@@ -395,7 +400,7 @@ struct InlineRemoteGlobalSearchPane: View {
                 }
                 .width(min: 110, ideal: 130, max: 160)
             } rows: {
-                ForEach(hits) { item in
+                ForEach(session.isConnected && session.canListDirectory ? hits : []) { item in
                     TableRow(item)
                         .itemProvider {
                             let dragged = selectedRemoteIDs.contains(item.id)
@@ -459,16 +464,27 @@ struct InlineRemoteGlobalSearchPane: View {
                     }
                 }
             } primaryAction: { ids in
+                guard session.isConnected && session.canListDirectory else {
+                    vm.showToast(settings.t("vm.connectFirst"))
+                    return
+                }
                 let targets = hits.filter { ids.contains($0.id) }
-                guard let single = targets.first else { return }
-                if single.isDirectory {
-                    Task { await session.loadRemoteDirectory(path: single.path) }
-                } else {
-                    session.requestDownloads(items: [single])
+                if targets.count > 1 {
+                    session.requestDownloads(items: targets.filter { !$0.isDirectory || !$0.isSymlink })
+                } else if let single = targets.first {
+                    if single.isDirectory {
+                        Task { await session.loadRemoteDirectory(path: single.path) }
+                    } else {
+                        session.requestDownloads(items: [single])
+                    }
                 }
             }
 
-            if queryEmpty {
+            if !session.isConnected || !session.canListDirectory {
+                Text(settings.t("vm.connectFirst"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if queryEmpty {
                 Text(settings.t("search.promptEmpty"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -519,6 +535,12 @@ struct InlineLocalGlobalSearchPane: View {
             if completed {
                 showCompletedIndexBar = false
             }
+        }
+        .onChange(of: vm.globalLocalTargetPaneID) { _, _ in
+            selectedLocalIDs.removeAll()
+        }
+        .onChange(of: vm.globalLocalSearchQuery) { _, _ in
+            selectedLocalIDs.removeAll()
         }
     }
 
@@ -685,6 +707,7 @@ struct InlineLocalGlobalSearchPane: View {
                             .glassPill(cornerRadius: 6)
                     }
                     .buttonStyle(.plain)
+                    HoverHelpQuestionBadge(helpText: settings.t("settings.autoBuildLocalIndex.hoverHelp"))
                 } else if vm.globalLocalSearchCompleted {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.caption)
@@ -743,6 +766,7 @@ struct InlineLocalGlobalSearchPane: View {
                             .glassPill(cornerRadius: 6)
                     }
                     .buttonStyle(.plain)
+                    HoverHelpQuestionBadge(helpText: settings.t("settings.autoBuildLocalIndex.hoverHelp"))
                 }
             }
 
@@ -862,14 +886,14 @@ struct InlineLocalGlobalSearchPane: View {
                     if targets.count == 1, let single = targets.first {
                         Button(single.isDirectory ? settings.t("local.openFolder") : settings.t("local.openFile")) {
                             if single.isDirectory {
-                                let targetPaneID = vm.globalLocalTargetPaneID ?? vm.activeLocalPaneID
+                                let targetPaneID = vm.targetLocalPaneForGlobalSearch()?.id ?? vm.activeLocalPaneID
                                 vm.navigateLocalPane(id: targetPaneID, to: single.url)
                             } else {
                                 NSWorkspace.shared.open(single.url)
                             }
                         }
                         Button(settings.t("search.jumpToParent")) {
-                            let targetPaneID = vm.globalLocalTargetPaneID ?? vm.activeLocalPaneID
+                            let targetPaneID = vm.targetLocalPaneForGlobalSearch()?.id ?? vm.activeLocalPaneID
                             vm.navigateLocalPane(id: targetPaneID, to: single.url.deletingLastPathComponent(), selectFileURL: single.url)
                         }
                     }
@@ -879,12 +903,17 @@ struct InlineLocalGlobalSearchPane: View {
                 }
             } primaryAction: { ids in
                 let targets = hits.filter { ids.contains($0.id) }
-                guard let single = targets.first else { return }
-                if single.isDirectory {
-                    let targetPaneID = vm.globalLocalTargetPaneID ?? vm.activeLocalPaneID
-                    vm.navigateLocalPane(id: targetPaneID, to: single.url)
-                } else {
-                    NSWorkspace.shared.open(single.url)
+                if targets.count > 1 {
+                    for t in targets where !t.isDirectory {
+                        NSWorkspace.shared.open(t.url)
+                    }
+                } else if let single = targets.first {
+                    if single.isDirectory {
+                        let targetPaneID = vm.targetLocalPaneForGlobalSearch()?.id ?? vm.activeLocalPaneID
+                        vm.navigateLocalPane(id: targetPaneID, to: single.url)
+                    } else {
+                        NSWorkspace.shared.open(single.url)
+                    }
                 }
             }
 

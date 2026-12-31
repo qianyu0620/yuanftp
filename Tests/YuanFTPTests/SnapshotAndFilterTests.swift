@@ -1551,6 +1551,42 @@ struct SnapshotAndFilterTests {
         let reloaded = RemoteSearchIndexStore(directoryURL: dir)
         #expect(reloaded.folderSize(serverKey: serverKey, path: "/docs") == 1234)
     }
+
+    @Test func browsingSubscribedFolderWithInspectDiffPreservesUnreadBaselineUntilAcknowledge() {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("yuanftp_browse_sub_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let snapURL = dir.appendingPathComponent("snapshots.json")
+        let serverKey = "ftp://demo@127.0.0.1:21"
+        let path = "/subscribed_big"
+        let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+
+        // Seed baseline on disk.
+        let store1 = DirectorySnapshotStore(storageURL: snapURL)
+        let v1 = [RemoteItem(name: "lec1.pdf", path: "\(path)/lec1.pdf", isDirectory: false, size: 100, modifiedAt: t0)]
+        _ = store1.inspectSubscribedDiff(serverKey: serverKey, path: path, items: v1, now: t0)
+
+        // Remote adds a file; user opens the folder to browse/download using `inspectSubscribedDiff`.
+        let v2 = [
+            RemoteItem(name: "lec1.pdf", path: "\(path)/lec1.pdf", isDirectory: false, size: 100, modifiedAt: t0),
+            RemoteItem(name: "lec2.pdf", path: "\(path)/lec2.pdf", isDirectory: false, size: 256, modifiedAt: t0.addingTimeInterval(300))
+        ]
+        let browse1 = store1.inspectSubscribedDiff(serverKey: serverKey, path: path, items: v2, now: t0.addingTimeInterval(300), persistFirstBaseline: false)
+        store1.flush()
+        #expect(browse1.hasChanges)
+        #expect(browse1.addedItems.map(\.name) == ["lec2.pdf"])
+
+        // Reloading from disk after browsing WITHOUT clicking `已知晓` must still show the unread update.
+        let store2 = DirectorySnapshotStore(storageURL: snapURL)
+        let browse2 = store2.inspectSubscribedDiff(serverKey: serverKey, path: path, items: v2, now: t0.addingTimeInterval(600), persistFirstBaseline: false)
+        #expect(browse2.hasChanges)
+        #expect(browse2.addedItems.map(\.name) == ["lec2.pdf"])
+
+        // Only explicit `acknowledge` advances the persisted baseline.
+        _ = store2.acknowledge(serverKey: serverKey, path: path, currentItems: v2)
+        let store3 = DirectorySnapshotStore(storageURL: snapURL)
+        let afterAck = store3.inspectSubscribedDiff(serverKey: serverKey, path: path, items: v2, now: t0.addingTimeInterval(900), persistFirstBaseline: false)
+        #expect(!afterAck.hasChanges)
+    }
 }
 
 private final class MockUpdateURLProtocol: URLProtocol, @unchecked Sendable {

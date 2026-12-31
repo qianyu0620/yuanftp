@@ -15,14 +15,23 @@ struct SettingsView: View {
     @State private var localIndexBuilding: (scanned: Int, progress: Double)?
 
     private var currentAppVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.2.9"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.2.10"
     }
 
     private func refreshLocalIndexStatus() {
         let store = LocalSearchIndexStore.shared
-        localIndexEntryCount = store.entryCount
+        let liveCount = store.entryCount
+        if liveCount > 0 {
+            localIndexEntryCount = liveCount
+            localIndexUpdatedAt = store.lastUpdatedAt
+        } else if let diskMeta = store.peekDiskHeaderMetadata() {
+            localIndexEntryCount = diskMeta.entryCount
+            localIndexUpdatedAt = diskMeta.updatedAt
+        } else {
+            localIndexEntryCount = 0
+            localIndexUpdatedAt = nil
+        }
         localIndexCacheBytes = store.cacheFileSizeBytes
-        localIndexUpdatedAt = store.lastUpdatedAt
         localIndexBuilding = WorkspaceRegistry.shared.localIndexBuildingSnapshot
     }
 
@@ -73,7 +82,12 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Stepper(settings.tf("settings.scanDepth", settings.subfolderScanDepth), value: $settings.subfolderScanDepth, in: 1...10)
-                    Toggle(settings.t("settings.autoIndexOnConnect"), isOn: $settings.autoBuildSearchIndexOnConnect)
+                    Toggle(isOn: $settings.autoBuildSearchIndexOnConnect) {
+                        HStack(spacing: 5) {
+                            Text(settings.t("settings.autoIndexOnConnect"))
+                            HoverHelpQuestionBadge(helpText: settings.t("settings.autoIndexOnConnect.hoverHelp"))
+                        }
+                    }
                     Text(settings.t("settings.autoIndexOnConnect.hint"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -99,7 +113,12 @@ struct SettingsView: View {
                 }
 
                 Section(settings.t("settings.section.localIndex")) {
-                    Toggle(settings.t("settings.autoBuildLocalIndex"), isOn: $settings.autoBuildLocalSearchIndex)
+                    Toggle(isOn: $settings.autoBuildLocalSearchIndex) {
+                        HStack(spacing: 5) {
+                            Text(settings.t("settings.autoBuildLocalIndex"))
+                            HoverHelpQuestionBadge(helpText: settings.t("settings.autoBuildLocalIndex.hoverHelp"))
+                        }
+                    }
                     Text(settings.t("settings.autoBuildLocalIndex.hint"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -356,6 +375,16 @@ struct SettingsView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: LocalSearchIndexStore.didChangeNotification)) { _ in
             refreshLocalIndexStatus()
+        }
+        .onChange(of: settings.autoBuildLocalSearchIndex) { _, enabled in
+            if enabled {
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(150))
+                    refreshLocalIndexStatus()
+                }
+            } else {
+                refreshLocalIndexStatus()
+            }
         }
         .task {
             await updateChecker.checkIfNeeded(currentVersion: currentAppVersion, force: false)

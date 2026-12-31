@@ -23,6 +23,19 @@ public actor S3ClientEngine: RemoteClient {
         self.timeoutSeconds = max(5, timeoutSeconds)
     }
 
+    deinit {
+        session?.invalidateAndCancel()
+    }
+
+    public func connectAsWorker(secret: String, seed: RemoteWorkerSeed?, log: @escaping LogCallback) async throws -> String {
+        session?.invalidateAndCancel()
+        session = Self.makeSession(timeoutSeconds: timeoutSeconds, trustSelfSigned: profile.trustSelfSignedCert)
+        self.secretAccessKey = secret
+        let startPath = ListingParser.normalizeRemotePath(profile.initialPath)
+        currentPath = startPath
+        return startPath
+    }
+
     private func activeSession() -> URLSession {
         if let existing = session {
             return existing
@@ -99,7 +112,7 @@ public actor S3ClientEngine: RemoteClient {
             let (data, resp) = try await activeSession().data(for: req)
             try validateHTTPResponse(resp, data: data, log: log)
 
-            let pageResult = S3XMLParser.parseObjectsPage(data: data, bucket: bucket, bucketInPath: profile.s3Bucket.isEmpty, prefix: prefix)
+            let pageResult = S3XMLParser.parseObjectsPage(data: data, bucket: bucket, bucketInPath: profile.s3Bucket.trimmingCharacters(in: .whitespaces).isEmpty, prefix: prefix)
             allItems.append(contentsOf: pageResult.items)
             if pageResult.isTruncated, let nextToken = pageResult.nextContinuationToken, !nextToken.isEmpty {
                 continuationToken = nextToken
@@ -122,18 +135,51 @@ public actor S3ClientEngine: RemoteClient {
 
     /// Bulk flat `ListObjectsV2` crawl (no delimiter) returning 1,000 objects per HTTP request,
     /// grouped by directory path with intermediate directory entries synthesized for instant S3 indexing.
+    /// Returns `true` if any prefix/bucket hit `maxPages` while still truncated.
+    @discardableResult
     public func crawlAllForIndex(
         startPrefix: String = "/",
         maxPages: Int = 100,
         onPage: @Sendable ([String: [RemoteItem]]) -> Void
-    ) async throws {
+    ) async throws -> Bool {
         let normalized = ListingParser.normalizeRemotePath(startPrefix)
-        let (bucket, prefix) = resolveBucketAndPrefix(path: normalized)
-        guard !bucket.isEmpty else { return }
-        let bucketInPath = profile.s3Bucket.isEmpty
-        var continuationToken: String? = nil
+        let configuredBucket = profile.s3Bucket.trimmingCharacters(in: .whitespaces)
+        let bucketInPath = configuredBucket.isEmpty
+        var anyTruncated = false
 
-        for _ in 0..<maxPages {
+        if bucketInPath && normalized == "/" {
+            let req = try signedRequest(method: "GET", bucket: "", key: "", queryItems: [], bodyHash: sha256Hex(Data()))
+            let (data, resp) = try await activeSession().data(for: req)
+            try validateHTTPResponse(resp, data: data) { _, _ in }
+            let buckets = S3XMLParser.parseBuckets(data: data)
+            if !buckets.isEmpty {
+                onPage(["/": buckets])
+            }
+            for b in buckets {
+                try Task.checkCancellation()
+                let t = try await crawlSingleBucketForIndex(bucket: b.name, prefix: "", bucketInPath: true, maxPages: maxPages, onPage: onPage)
+                if t { anyTruncated = true }
+            }
+            return anyTruncated
+        }
+
+        let (bucket, prefix) = resolveBucketAndPrefix(path: normalized)
+        guard !bucket.isEmpty else { return false }
+        return try await crawlSingleBucketForIndex(bucket: bucket, prefix: prefix, bucketInPath: bucketInPath, maxPages: maxPages, onPage: onPage)
+    }
+
+    private func crawlSingleBucketForIndex(
+        bucket: String,
+        prefix: String,
+        bucketInPath: Bool,
+        maxPages: Int,
+        onPage: @Sendable ([String: [RemoteItem]]) -> Void
+    ) async throws -> Bool {
+        var continuationToken: String? = nil
+        var emittedAny = false
+        var wasTruncated = false
+
+        for page in 0..<maxPages {
             try Task.checkCancellation()
             var queryItems = [
                 URLQueryItem(name: "list-type", value: "2"),
@@ -149,7 +195,7 @@ public actor S3ClientEngine: RemoteClient {
             let (data, resp) = try await activeSession().data(for: req)
             try validateHTTPResponse(resp, data: data) { _, _ in }
 
-            let pageResult = S3XMLParser.parseObjectsPage(data: data, bucket: bucket, bucketInPath: bucketInPath, prefix: "")
+            let pageResult = S3XMLParser.parseObjectsPage(data: data, bucket: bucket, bucketInPath: bucketInPath, prefix: "", includeDirectoryMarkers: true)
             var grouped: [String: [RemoteItem]] = [:]
             var seenInDir: [String: Set<String>] = [:]
 
@@ -162,12 +208,21 @@ public actor S3ClientEngine: RemoteClient {
                 }
             }
 
-            for obj in pageResult.items where !obj.isDirectory {
+            for obj in pageResult.items {
                 let fullPath = ListingParser.normalizeRemotePath(obj.path)
                 let parentDir = ListingParser.parentRemotePath(of: fullPath)
                 let name = (fullPath as NSString).lastPathComponent
-                let fileItem = RemoteItem(name: name, path: fullPath, isDirectory: false, size: obj.size, modifiedAt: obj.modifiedAt)
-                addItem(fileItem, under: parentDir)
+                if obj.isDirectory {
+                    if grouped[fullPath] == nil {
+                        grouped[fullPath] = []
+                    }
+                    if fullPath != "/" {
+                        addItem(RemoteItem(name: name, path: fullPath, isDirectory: true, size: 0, modifiedAt: obj.modifiedAt), under: parentDir)
+                    }
+                } else {
+                    let fileItem = RemoteItem(name: name, path: fullPath, isDirectory: false, size: obj.size, modifiedAt: obj.modifiedAt)
+                    addItem(fileItem, under: parentDir)
+                }
 
                 // Synthesize every ancestor directory node up to "/".
                 var cursor = parentDir
@@ -181,14 +236,29 @@ public actor S3ClientEngine: RemoteClient {
             }
 
             if !grouped.isEmpty {
+                emittedAny = true
                 onPage(grouped)
             }
             if pageResult.isTruncated, let nextToken = pageResult.nextContinuationToken, !nextToken.isEmpty {
+                if page == maxPages - 1 {
+                    wasTruncated = true
+                }
                 continuationToken = nextToken
             } else {
+                wasTruncated = false
                 break
             }
         }
+        if !emittedAny {
+            let emptyRoot: String
+            if bucketInPath {
+                emptyRoot = prefix.isEmpty ? "/\(bucket)" : ListingParser.normalizeRemotePath("/\(bucket)/\(prefix)")
+            } else {
+                emptyRoot = prefix.isEmpty ? "/" : ListingParser.normalizeRemotePath("/\(prefix)")
+            }
+            onPage([emptyRoot: []])
+        }
+        return wasTruncated
     }
 
     public func downloadFile(
@@ -199,8 +269,20 @@ public actor S3ClientEngine: RemoteClient {
         log: @escaping LogCallback
     ) async throws -> Int64 {
         let (bucket, key) = resolveBucketAndPrefix(path: item.path, isFile: true)
+        guard !bucket.isEmpty else {
+            throw YuanFTPError.invalidInput("请先进入具体的 S3 存储桶后再执行下载")
+        }
+        let fm = FileManager.default
+        let localSize: Int64 = {
+            guard let attrs = try? fm.attributesOfItem(atPath: localURL.path) else { return 0 }
+            return (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        }()
+        if item.size > 0 && resumeOffset >= item.size && localSize >= item.size {
+            progress(item.size, item.size)
+            return item.size
+        }
+        let canResume = resumeOffset > 0 && localSize >= resumeOffset && (item.size <= 0 || resumeOffset < item.size)
         var req = try signedRequest(method: "GET", bucket: bucket, key: key, queryItems: [], bodyHash: sha256Hex(Data()))
-        let canResume = resumeOffset > 0 && FileManager.default.fileExists(atPath: localURL.path)
         if canResume {
             req.setValue("bytes=\(resumeOffset)-", forHTTPHeaderField: "Range")
             log(.sent, "S3 GET /\(bucket)/\(key) Range: bytes=\(resumeOffset)-")
@@ -221,9 +303,9 @@ public actor S3ClientEngine: RemoteClient {
         }
 
         let dir = localURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         if startOffset == 0 {
-            FileManager.default.createFile(atPath: localURL.path, contents: nil)
+            fm.createFile(atPath: localURL.path, contents: nil)
         }
 
         guard let handle = try? FileHandle(forWritingTo: localURL) else {
@@ -232,6 +314,9 @@ public actor S3ClientEngine: RemoteClient {
         defer { try? handle.close() }
         if startOffset > 0 {
             try handle.seek(toOffset: UInt64(startOffset))
+            if localSize > startOffset {
+                try handle.truncate(atOffset: UInt64(startOffset))
+            }
         }
 
         var written = startOffset
@@ -258,7 +343,7 @@ public actor S3ClientEngine: RemoteClient {
         }
         progress(written, max(written, expectedTotal))
 
-        if AppSettings.shared.preserveRemoteTimestamp, let mdate = item.modifiedAt {
+        if AppSettings.shared.threadSafePreserveRemoteTimestamp, let mdate = item.modifiedAt {
             TimeCalibrator.applyModificationDate(mdate, toLocalURL: localURL)
         }
         return written
@@ -279,7 +364,7 @@ public actor S3ClientEngine: RemoteClient {
         var req = try signedRequest(method: "GET", bucket: bucket, key: key, queryItems: [], bodyHash: sha256Hex(Data()))
         req.setValue("bytes=\(startOffset)-\(endByte)", forHTTPHeaderField: "Range")
         log(.sent, "S3 GET /\(bucket)/\(key) Range: bytes=\(startOffset)-\(endByte)")
-        let (data, resp) = try await activeSession().data(for: req)
+        let (asyncBytes, resp) = try await activeSession().bytes(for: req)
         guard let http = resp as? HTTPURLResponse else {
             throw YuanFTPError.connectionFailed("无效的 S3 响应")
         }
@@ -288,7 +373,12 @@ public actor S3ClientEngine: RemoteClient {
             throw YuanFTPError.notSupported("S3 服务端未返回 206 分段响应")
         }
         guard http.statusCode == 206 else {
-            let bodyMsg = String(data: data, encoding: .utf8)?.prefix(200) ?? ""
+            var errData = Data()
+            for try await b in asyncBytes {
+                errData.append(b)
+                if errData.count >= 512 { break }
+            }
+            let bodyMsg = String(data: errData, encoding: .utf8)?.prefix(200) ?? ""
             throw YuanFTPError.protocolError(http.statusCode, String(bodyMsg))
         }
         guard let handle = try? FileHandle(forWritingTo: localFileURL) else {
@@ -296,10 +386,41 @@ public actor S3ClientEngine: RemoteClient {
         }
         defer { try? handle.close() }
         try handle.seek(toOffset: UInt64(writeOffset))
-        try handle.write(contentsOf: data)
-        let got = Int64(data.count)
-        progress(got)
-        return got
+
+        let chunkLimit = 262_144
+        var buffer = Data()
+        buffer.reserveCapacity(chunkLimit)
+        var received: Int64 = 0
+
+        for try await byte in asyncBytes {
+            if received >= length { break }
+            buffer.append(byte)
+            if buffer.count >= chunkLimit {
+                try Task.checkCancellation()
+                let allow = Int(min(Int64(buffer.count), length - received))
+                if allow < buffer.count {
+                    try handle.write(contentsOf: buffer.prefix(allow))
+                } else {
+                    try handle.write(contentsOf: buffer)
+                }
+                received += Int64(allow)
+                buffer.removeAll(keepingCapacity: true)
+                progress(received)
+            }
+        }
+        if !buffer.isEmpty && received < length {
+            try Task.checkCancellation()
+            let allow = Int(min(Int64(buffer.count), length - received))
+            if allow < buffer.count {
+                try handle.write(contentsOf: buffer.prefix(allow))
+            } else {
+                try handle.write(contentsOf: buffer)
+            }
+            received += Int64(allow)
+            buffer.removeAll(keepingCapacity: false)
+            progress(received)
+        }
+        return received
     }
 
     public func uploadFile(
@@ -309,16 +430,20 @@ public actor S3ClientEngine: RemoteClient {
         progress: @escaping ProgressCallback,
         log: @escaping LogCallback
     ) async throws -> UploadOutcome {
-        let attrs = try FileManager.default.attributesOfItem(atPath: localURL.path)
-        let totalBytes = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-        let bodyHash = try sha256HexStreaming(fileURL: localURL)
         let (bucket, key) = resolveBucketAndPrefix(path: remotePath, isFile: true)
+        guard !bucket.isEmpty, !key.isEmpty else {
+            throw YuanFTPError.invalidInput("请先进入具体的 S3 存储桶后再执行上传")
+        }
+        let resolvedLocalURL = localURL.resolvingSymlinksInPath()
+        let attrs = try FileManager.default.attributesOfItem(atPath: resolvedLocalURL.path)
+        let totalBytes = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let bodyHash = try await Self.sha256HexStreamingOffActor(fileURL: resolvedLocalURL)
         var req = try signedRequest(method: "PUT", bucket: bucket, key: key, queryItems: [], bodyHash: bodyHash)
         req.setValue("\(totalBytes)", forHTTPHeaderField: "Content-Length")
 
         progress(0, totalBytes)
         log(.sent, "S3 PUT /\(bucket)/\(key) (\(totalBytes) B)")
-        let (respData, resp) = try await activeSession().upload(for: req, fromFile: localURL)
+        let (respData, resp) = try await activeSession().upload(for: req, fromFile: resolvedLocalURL)
         try validateHTTPResponse(resp, data: respData, log: log)
         progress(totalBytes, totalBytes)
         return UploadOutcome(remotePath: remotePath, bytesSent: totalBytes, verifiedByServer: true, verificationNote: "S3 HTTP 200 确认")
@@ -326,6 +451,9 @@ public actor S3ClientEngine: RemoteClient {
 
     public func createDirectory(path: String, log: @escaping LogCallback) async throws {
         let (bucket, rawPrefix) = resolveBucketAndPrefix(path: path, isFile: false)
+        guard !bucket.isEmpty, !rawPrefix.isEmpty else {
+            throw YuanFTPError.invalidInput("请先进入具体的 S3 存储桶后再创建文件夹")
+        }
         let key = rawPrefix.hasSuffix("/") ? rawPrefix : rawPrefix + "/"
         var req = try signedRequest(method: "PUT", bucket: bucket, key: key, queryItems: [], bodyHash: sha256Hex(Data()))
         req.httpBody = Data()
@@ -337,9 +465,55 @@ public actor S3ClientEngine: RemoteClient {
 
     public func deleteItem(item: RemoteItem, log: @escaping LogCallback) async throws {
         let (bucket, rawKey) = resolveBucketAndPrefix(path: item.path, isFile: !item.isDirectory)
-        let key = item.isDirectory && !rawKey.hasSuffix("/") ? rawKey + "/" : rawKey
-        let req = try signedRequest(method: "DELETE", bucket: bucket, key: key, queryItems: [], bodyHash: sha256Hex(Data()))
-        log(.sent, "S3 DELETE /\(bucket)/\(key)")
+        guard !bucket.isEmpty, !rawKey.isEmpty else {
+            throw YuanFTPError.invalidInput("请先进入具体的 S3 存储桶后再执行删除（已阻止误删存储桶）")
+        }
+        if item.isDirectory {
+            let prefix = rawKey.hasSuffix("/") ? rawKey : rawKey + "/"
+            var continuationToken: String? = nil
+            var keysToDelete: [String] = []
+            for _ in 0..<200 {
+                try Task.checkCancellation()
+                var queryItems = [
+                    URLQueryItem(name: "list-type", value: "2"),
+                    URLQueryItem(name: "prefix", value: prefix),
+                    URLQueryItem(name: "max-keys", value: "1000")
+                ]
+                if let token = continuationToken, !token.isEmpty {
+                    queryItems.append(URLQueryItem(name: "continuation-token", value: token))
+                }
+                let listReq = try signedRequest(method: "GET", bucket: bucket, key: "", queryItems: queryItems, bodyHash: sha256Hex(Data()))
+                let (data, resp) = try await activeSession().data(for: listReq)
+                try validateHTTPResponse(resp, data: data, log: log)
+                let page = S3XMLParser.parseObjectsPage(data: data, bucket: bucket, bucketInPath: false, prefix: "", includeDirectoryMarkers: true)
+                for obj in page.items {
+                    let trimmedPath = obj.path.hasPrefix("/") ? String(obj.path.dropFirst()) : obj.path
+                    if obj.isDirectory {
+                        keysToDelete.append(trimmedPath.hasSuffix("/") ? trimmedPath : trimmedPath + "/")
+                    } else if !trimmedPath.isEmpty {
+                        keysToDelete.append(trimmedPath)
+                    }
+                }
+                if page.isTruncated, let next = page.nextContinuationToken, !next.isEmpty {
+                    continuationToken = next
+                } else {
+                    break
+                }
+            }
+            if !keysToDelete.contains(prefix) {
+                keysToDelete.append(prefix)
+            }
+            for k in Set(keysToDelete).sorted(by: { $0.count > $1.count }) {
+                try Task.checkCancellation()
+                let req = try signedRequest(method: "DELETE", bucket: bucket, key: k, queryItems: [], bodyHash: sha256Hex(Data()))
+                log(.sent, "S3 DELETE /\(bucket)/\(k)")
+                let (data, resp) = try await activeSession().data(for: req)
+                try validateHTTPResponse(resp, data: data, log: log)
+            }
+            return
+        }
+        let req = try signedRequest(method: "DELETE", bucket: bucket, key: rawKey, queryItems: [], bodyHash: sha256Hex(Data()))
+        log(.sent, "S3 DELETE /\(bucket)/\(rawKey)")
         let (data, resp) = try await activeSession().data(for: req)
         try validateHTTPResponse(resp, data: data, log: log)
     }
@@ -374,7 +548,10 @@ public actor S3ClientEngine: RemoteClient {
     private func buildBaseURL(bucket: String) throws -> URL {
         let epRaw = profile.s3Endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         let defaultEndpoint = "https://s3.\(profile.s3Region.isEmpty ? "us-east-1" : profile.s3Region).amazonaws.com"
-        let chosen = epRaw.isEmpty ? defaultEndpoint : (epRaw.hasPrefix("http") ? epRaw : "https://\(epRaw)")
+        let epLower = epRaw.lowercased()
+        let chosen = epRaw.isEmpty
+            ? defaultEndpoint
+            : ((epLower.hasPrefix("http://") || epLower.hasPrefix("https://")) ? epRaw : "https://\(epRaw)")
         guard var comps = URLComponents(string: chosen) else {
             throw YuanFTPError.invalidInput("无效的 S3 Endpoint：\(chosen)")
         }
@@ -400,8 +577,14 @@ public actor S3ClientEngine: RemoteClient {
             throw YuanFTPError.invalidInput("无效的 S3 URL：\(baseURL.absoluteString)")
         }
 
-        // Build canonical URI path
+        // Build canonical URI path (preserving any non-root base path from endpoint)
         var pathSegments: [String] = []
+        let basePath = comps.path
+        if !basePath.isEmpty && basePath != "/" {
+            for seg in basePath.split(separator: "/", omittingEmptySubsequences: true) {
+                pathSegments.append(String(seg))
+            }
+        }
         if profile.s3UsePathStyle && !bucket.isEmpty {
             pathSegments.append(bucket)
         }
@@ -441,11 +624,15 @@ public actor S3ClientEngine: RemoteClient {
 
         let amzDate = Self.formatAMZDate(now)
         let dateStamp = String(amzDate.prefix(8))
+        let schemeLower = finalURL.scheme?.lowercased() ?? "https"
+        let rawHost = (comps.percentEncodedHost ?? finalURL.host ?? "").lowercased()
+        let normalizedHost = (rawHost.contains(":") && !rawHost.hasPrefix("[")) ? "[\(rawHost)]" : rawHost
         let hostHeader: String
-        if let port = finalURL.port, port != 80 && port != 443 {
-            hostHeader = "\(finalURL.host ?? ""):\(port)"
+        if let port = finalURL.port {
+            let isDefaultPort = (schemeLower == "http" && port == 80) || (schemeLower == "https" && port == 443)
+            hostHeader = isDefaultPort ? normalizedHost : "\(normalizedHost):\(port)"
         } else {
-            hostHeader = finalURL.host ?? ""
+            hostHeader = normalizedHost
         }
 
         request.setValue(hostHeader, forHTTPHeaderField: "Host")
@@ -502,19 +689,21 @@ public actor S3ClientEngine: RemoteClient {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    private func sha256HexStreaming(fileURL: URL) throws -> String {
-        guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
-            throw YuanFTPError.ioError("无法读取本地文件 \(fileURL.lastPathComponent)")
-        }
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while true {
-            try Task.checkCancellation()
-            let chunk = try handle.read(upToCount: 1_048_576) ?? Data()
-            if chunk.isEmpty { break }
-            hasher.update(data: chunk)
-        }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    private static func sha256HexStreamingOffActor(fileURL: URL) async throws -> String {
+        try await Task.detached(priority: .userInitiated) {
+            guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
+                throw YuanFTPError.ioError("无法读取本地文件 \(fileURL.lastPathComponent)")
+            }
+            defer { try? handle.close() }
+            var hasher = SHA256()
+            while true {
+                try Task.checkCancellation()
+                let chunk = try handle.read(upToCount: 1_048_576) ?? Data()
+                if chunk.isEmpty { break }
+                hasher.update(data: chunk)
+            }
+            return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        }.value
     }
 
     private func hmacSHA256(key: Data, data: Data) -> Data {
@@ -582,8 +771,8 @@ public enum S3XMLParser {
         public let nextContinuationToken: String?
     }
 
-    public static func parseObjectsPage(data: Data, bucket: String, bucketInPath: Bool, prefix: String) -> ObjectsPageResult {
-        let delegate = ObjectsDelegate(bucket: bucket, bucketInPath: bucketInPath, prefix: prefix)
+    public static func parseObjectsPage(data: Data, bucket: String, bucketInPath: Bool, prefix: String, includeDirectoryMarkers: Bool = false) -> ObjectsPageResult {
+        let delegate = ObjectsDelegate(bucket: bucket, bucketInPath: bucketInPath, prefix: prefix, includeDirectoryMarkers: includeDirectoryMarkers)
         let parser = XMLParser(data: data)
         parser.delegate = delegate
         parser.parse()
@@ -639,6 +828,7 @@ public enum S3XMLParser {
         let bucket: String
         let bucketInPath: Bool
         let prefix: String
+        let includeDirectoryMarkers: Bool
         var items: [RemoteItem] = []
         var inContents = false
         var inCommonPrefix = false
@@ -651,10 +841,11 @@ public enum S3XMLParser {
         var isTruncated = false
         var nextContinuationToken: String?
 
-        init(bucket: String, bucketInPath: Bool, prefix: String) {
+        init(bucket: String, bucketInPath: Bool, prefix: String, includeDirectoryMarkers: Bool = false) {
             self.bucket = bucket
             self.bucketInPath = bucketInPath
             self.prefix = prefix
+            self.includeDirectoryMarkers = includeDirectoryMarkers
         }
 
         func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
@@ -683,8 +874,18 @@ public enum S3XMLParser {
         func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
             if elementName == "Contents" && inContents {
                 inContents = false
-                let key = curKey.trimmingCharacters(in: .whitespacesAndNewlines)
-                if key == prefix || key.isEmpty || key.hasSuffix("/") { return }
+                let key = curKey
+                if key == prefix || key.isEmpty { return }
+                if key.hasSuffix("/") {
+                    guard includeDirectoryMarkers else { return }
+                    let trimmedKey = String(key.dropLast())
+                    guard !trimmedKey.isEmpty else { return }
+                    let date = parseS3Date(curDate.trimmingCharacters(in: .whitespacesAndNewlines))
+                    let fullPath = bucketInPath ? "/\(bucket)/\(trimmedKey)" : "/\(trimmedKey)"
+                    let displayName = (trimmedKey as NSString).lastPathComponent
+                    items.append(RemoteItem(name: displayName, path: fullPath, isDirectory: true, size: 0, modifiedAt: date))
+                    return
+                }
                 let displayName = key.hasPrefix(prefix) ? String(key.dropFirst(prefix.count)) : key
                 guard !displayName.isEmpty else { return }
                 let size = Int64(curSize.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
@@ -693,7 +894,7 @@ public enum S3XMLParser {
                 items.append(RemoteItem(name: displayName, path: fullPath, isDirectory: false, size: size, modifiedAt: date))
             } else if elementName == "CommonPrefixes" && inCommonPrefix {
                 inCommonPrefix = false
-                let pfx = curKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                let pfx = curKey
                 guard pfx != prefix, !pfx.isEmpty else { return }
                 var displayName = pfx.hasPrefix(prefix) ? String(pfx.dropFirst(prefix.count)) : pfx
                 if displayName.hasSuffix("/") { displayName.removeLast() }

@@ -403,7 +403,11 @@ extension L10n {
         "remote.newPane.help": "Ajouter un volet de connexion distante côte à côte",
         "remote.closePane": "Fermer ce volet distant",
         "remote.switchServer": "Changer ou connecter un signet",
+        "sidebar.connectInCurrentPane": "Connecter dans le volet actuel",
         "sidebar.openInNewPane": "Connecter dans un nouveau volet côte à côte",
+        "remote.openFolderInNewPane": "Ouvrir le dossier dans un nouveau volet",
+        "remote.openInNewWindow": "Ouvrir la connexion dans une nouvelle fenêtre",
+        "remote.sharedConnectionToast": "Connexions simultanées limitées par le serveur ; session partagée",
         "search.remoteInlineTitle": "Recherche globale distante",
         "search.localInlineTitle": "Recherche globale locale",
         "search.closePane": "Fermer le volet de recherche globale",
@@ -490,6 +494,8 @@ extension L10n {
         "settings.section.localIndex": "Index local et cache",
         "settings.autoBuildLocalIndex": "Construire et mettre en cache l’index local en arrière-plan",
         "settings.autoBuildLocalIndex.hint": "Utilise getattrlistbulk en parallèle basse priorité, un cache binaire mmap sans copie (local_index_v4.bin) et FSEvents temps réel sans bloquer l’interface.",
+        "settings.autoIndexOnConnect.hoverHelp": "Désactivé par défaut. Une fois activé, lit la structure des dossiers distants en arrière-plan à la connexion, ce qui consomme de la mémoire vive (RAM) et des connexions supplémentaires. Cède automatiquement la priorité aux actions au premier plan.",
+        "settings.autoBuildLocalIndex.hoverHelp": "Désactivé par défaut. Requiert l’autorisation de lecture des dossiers locaux (macOS peut demander l’accès au Bureau, Documents, Téléchargements, etc.) et utilise de la mémoire vive (RAM) ainsi qu’un léger cache disque en arrière-plan.",
         "settings.localIndex.statusReady": "%d éléments en cache · %@ · Mis à jour %@",
         "settings.localIndex.statusBuilding": "Indexation en arrière-plan · %d scannés (%d%%)",
         "settings.localIndex.statusEmpty": "Aucun cache d’index local",
@@ -530,6 +536,13 @@ extension L10n {
         "sub.errConnectLimited": "Connexion limitée par le serveur — nouvelle tentative séquentielle lorsque disponible",
         "sub.rowScanningLive": "Analyse récursive (%d dossier(s)) · En cours : %@",
         "sub.rowQueuedWaiting": "En file d’attente (démarre après la fin du dossier précédent)",
-        "sub.bannerViewList": "Voir la liste"
+        "sub.bannerViewList": "Voir la liste",
+        "search.globalBadge": "G",
+        "drawer.collapse": "Réduire le panneau de transfert",
+        "common.copy": "Copier",
+        "vm.retryRequiresOriginalServer": "Reconnectez-vous d’abord au serveur d’origine avant de réessayer",
+        "preview.unsavedTitle": "Modifications non enregistrées",
+        "preview.unsavedMessage": "La fermeture supprimera vos modifications non enregistrées. Continuer ?",
+        "preview.discard": "Ignorer"
     ]
 }

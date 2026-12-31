@@ -403,7 +403,11 @@ extension L10n {
         "remote.newPane.help": "Weiteren Remote-Verbindungsbereich nebeneinander hinzufügen",
         "remote.closePane": "Diesen Remote-Bereich schließen",
         "remote.switchServer": "Lesezeichen wechseln oder verbinden",
+        "sidebar.connectInCurrentPane": "Im aktuellen Bereich verbinden",
         "sidebar.openInNewPane": "In neuem Bereich nebeneinander verbinden",
+        "remote.openFolderInNewPane": "Ordner in neuem Bereich öffnen",
+        "remote.openInNewWindow": "Aktuelle Verbindung in neuem Fenster öffnen",
+        "remote.sharedConnectionToast": "Server begrenzt gleichzeitige Verbindungen; aktive Sitzung wird geteilt",
         "search.remoteInlineTitle": "Globale Remote-Suche",
         "search.localInlineTitle": "Globale lokale Suche",
         "search.closePane": "Globalen Suchbereich schließen",
@@ -490,6 +494,8 @@ extension L10n {
         "settings.section.localIndex": "Lokaler Dateiindex & Cache",
         "settings.autoBuildLocalIndex": "Lokalen Dateiindex automatisch im Hintergrund aufbauen & cachen",
         "settings.autoBuildLocalIndex.hint": "Nutzt paralleles getattrlistbulk mit niedriger Priorität, Zero-Copy-mmap-Binärcache (local_index_v4.bin) und FSEvents-Delta-Sync ohne UI-Ruckler.",
+        "settings.autoIndexOnConnect.hoverHelp": "Standardmäßig deaktiviert. Liest beim Verbinden entfernte Verzeichnislisten im Hintergrund ein, was zusätzlichen Arbeitsspeicher (RAM) und Hintergrundverbindungen belegt. Weicht auf Servern mit Verbindungslimit automatisch Vordergrundaktionen.",
+        "settings.autoBuildLocalIndex.hoverHelp": "Standardmäßig deaktiviert. Benötigt Leserechte für lokale Ordner (macOS fragt ggf. nach Schreibtisch, Dokumente, Downloads usw.) und belegt beim Scannen und Cachen im Hintergrund Arbeitsspeicher (RAM) sowie etwas Speicherplatz.",
         "settings.localIndex.statusReady": "%d Einträge im Cache · %@ · Stand %@",
         "settings.localIndex.statusBuilding": "Indizierung läuft · %d gescannt (%d%%)",
         "settings.localIndex.statusEmpty": "Noch kein lokaler Index-Cache vorhanden",
@@ -530,6 +536,13 @@ extension L10n {
         "sub.errConnectLimited": "Verbindung durch Serverlimit begrenzt — wird im Leerlauf sequenziell erneut versucht",
         "sub.rowScanningLive": "Unterordner werden geprüft (%d Ordner) · Aktuell: %@",
         "sub.rowQueuedWaiting": "Warteschlange (startet nach vollständigem Abschluss des vorherigen Ordners)",
-        "sub.bannerViewList": "Liste anzeigen"
+        "sub.bannerViewList": "Liste anzeigen",
+        "search.globalBadge": "G",
+        "drawer.collapse": "Übertragungsbereich einklappen",
+        "common.copy": "Kopieren",
+        "vm.retryRequiresOriginalServer": "Bitte verbinden Sie sich erneut mit dem ursprünglichen Server",
+        "preview.unsavedTitle": "Ungespeicherte Änderungen",
+        "preview.unsavedMessage": "Beim Schließen gehen ungespeicherte Änderungen verloren. Fortfahren?",
+        "preview.discard": "Verwerfen"
     ]
 }

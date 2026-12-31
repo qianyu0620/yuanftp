@@ -4,6 +4,16 @@ import YuanFTPCore
 struct SubfolderUpdateSheet: View {
     @ObservedObject var vm: WorkspaceViewModel
     @ObservedObject var settings: AppSettings
+
+    var body: some View {
+        SubfolderUpdateSheetContent(vm: vm, targetPane: vm.subfolderSheetRemotePane, settings: settings)
+    }
+}
+
+private struct SubfolderUpdateSheetContent: View {
+    @ObservedObject var vm: WorkspaceViewModel
+    @ObservedObject var targetPane: RemotePaneSession
+    @ObservedObject var settings: AppSettings
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -17,7 +27,7 @@ struct SubfolderUpdateSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                if vm.isScanningSubfolders {
+                if targetPane.isScanningSubfolders {
                     ProgressView()
                         .controlSize(.small)
                 }
@@ -26,7 +36,6 @@ struct SubfolderUpdateSheet: View {
 
             Divider()
 
-            let targetPane = vm.subfolderSheetRemotePane
             let changed = targetPane.subfolderSummaries.filter { !$0.isFirstVisit && $0.changeCount > 0 }
             let firstVisits = targetPane.subfolderSummaries.filter { $0.isFirstVisit }
 
@@ -62,7 +71,15 @@ struct SubfolderUpdateSheet: View {
                                         let files = (summary.addedItems + summary.modifiedItems).filter { !$0.isDirectory }
                                         if !files.isEmpty {
                                             Button(settings.tf("subfolder.downloadAll", files.count)) {
-                                                targetPane.requestDownloads(items: files)
+                                                let needsPrompt = vm.localPanes.count > 1 && (settings.multiPaneDownloadTarget < 0 || settings.multiPaneDownloadTarget >= vm.localPanes.count)
+                                                if needsPrompt {
+                                                    dismiss()
+                                                    vm.runAfterSheetDismiss {
+                                                        targetPane.requestDownloads(items: files)
+                                                    }
+                                                } else {
+                                                    targetPane.requestDownloads(items: files)
+                                                }
                                             }
                                             .controlSize(.mini)
                                             .buttonStyle(.borderedProminent)

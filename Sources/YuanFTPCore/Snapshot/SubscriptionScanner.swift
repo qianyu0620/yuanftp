@@ -93,7 +93,7 @@ public enum SubscriptionScanner {
     }
 
     private static func isValidChildDirectory(_ item: RemoteItem) -> Bool {
-        guard item.isDirectory else { return false }
+        guard item.isDirectory && !item.isSymlink else { return false }
         let n = item.name
         return !n.isEmpty && n != "." && n != ".." && n != ".git"
     }
@@ -143,6 +143,7 @@ public enum SubscriptionScanner {
         folderMissingMessage: String,
         snapshotStore: DirectorySnapshotStore,
         subscriptionStore: FolderSubscriptionStore,
+        countedDirPaths: inout Set<String>,
         changeCountByFolder: inout [String: Int]
     ) -> (result: SubscribedFolderCheckResult, subChangeMap: [String: Int]) {
         let normRoot = ListingParser.normalizeRemotePath(sub.path)
@@ -207,7 +208,9 @@ public enum SubscriptionScanner {
                         modifiedItems: diff.modifiedItems,
                         removedEntries: diff.removedEntries
                     ))
-                    rollUpChangeCount(diff.totalChangeCount, from: next.path, into: &changeCountByFolder)
+                    if countedDirPaths.insert(next.path).inserted {
+                        rollUpChangeCount(diff.totalChangeCount, from: next.path, into: &changeCountByFolder)
+                    }
                     rollUpChangeCount(diff.totalChangeCount, from: next.path, into: &subChangeMap)
                 }
             }
@@ -275,6 +278,7 @@ public enum SubscriptionScanner {
         existingClient: (any RemoteClient)? = nil,
         canUseMainClient: Bool = false,
         canUseMainClientNow: (@Sendable () async -> Bool)? = nil,
+        waitUntilMainIdle: (@Sendable () async -> Bool)? = nil,
         restorePathAfterSharedScan: String? = nil,
         encodingOverride: RemoteEncodingOption,
         timeoutSeconds: Int,
@@ -293,7 +297,8 @@ public enum SubscriptionScanner {
         onProgress: (@Sendable (SubscriptionScanProgress) -> Void)? = nil,
         onSubscriptionCompleted: (@Sendable (SubscribedFolderCheckResult, [String: Int]) -> Void)? = nil,
         onWorkersChanged: (@Sendable ([any RemoteClient]) async -> Void)? = nil,
-        isCancelled: (@Sendable () async -> Bool)? = nil
+        isCancelled: (@Sendable () async -> Bool)? = nil,
+        seedListings: [String: [RemoteItem]] = [:]
     ) async -> SubscriptionServerScanOutcome {
         guard !subscriptions.isEmpty, profile.protocolType.supportsDirectoryListing else {
             return SubscriptionServerScanOutcome(
@@ -347,6 +352,7 @@ public enum SubscriptionScanner {
             existingClient: existingClient,
             canUseMainClient: canUseMainClient,
             canUseMainClientNow: canUseMainClientNow,
+            waitUntilMainIdle: waitUntilMainIdle,
             restorePathAfterSharedScan: restorePathAfterSharedScan,
             encodingOverride: encodingOverride,
             timeoutSeconds: timeoutSeconds,
@@ -365,7 +371,8 @@ public enum SubscriptionScanner {
             onProgress: onProgress,
             onSubscriptionCompleted: onSubscriptionCompleted,
             onWorkersChanged: onWorkersChanged,
-            isCancelled: isCancelled
+            isCancelled: isCancelled,
+            seedListings: seedListings
         )
     }
 
@@ -451,6 +458,7 @@ public enum SubscriptionScanner {
 
         let collector = S3ListingCollector()
         var failedPrefixes = Set<String>()
+        var truncatedPrefixes = Set<String>()
         var errorByPrefix: [String: String] = [:]
         let roots = minimalCoveringRoots(subscriptions.map(\.path))
 
@@ -466,8 +474,11 @@ public enum SubscriptionScanner {
                 totalScannedDirectories: 0
             ))
             do {
-                try await s3Client.crawlAllForIndex(startPrefix: rootPrefix, maxPages: 200) { grouped in
+                let wasTruncated = try await s3Client.crawlAllForIndex(startPrefix: rootPrefix, maxPages: 200) { grouped in
                     collector.merge(grouped)
+                }
+                if wasTruncated {
+                    truncatedPrefixes.insert(rootPrefix)
                 }
             } catch {
                 if await shouldAbort(isCancelled) { break }
@@ -515,6 +526,7 @@ public enum SubscriptionScanner {
 
         var results: [SubscribedFolderCheckResult] = []
         var changeCountByFolder: [String: Int] = [:]
+        var countedDirPaths = Set<String>()
         var runningDirs = 0
         for (idx, sub) in subscriptions.enumerated() {
             if await shouldAbort(isCancelled) { break }
@@ -530,20 +542,38 @@ public enum SubscriptionScanner {
                 folderMissingMessage: folderMissingMessage,
                 snapshotStore: snapshotStore,
                 subscriptionStore: subscriptionStore,
+                countedDirPaths: &countedDirPaths,
                 changeCountByFolder: &changeCountByFolder
             )
-            runningDirs += evaluated.result.scannedDirectoryCount
+            var adjustedResult = evaluated.result
+            let normSubPath = ListingParser.normalizeRemotePath(sub.path)
+            if truncatedPrefixes.contains(where: { $0 == "/" || normSubPath == $0 || normSubPath.hasPrefix($0 + "/") }) {
+                adjustedResult.isTruncated = true
+                adjustedResult.subpathDiffs = adjustedResult.subpathDiffs.compactMap { diff in
+                    if diff.addedItems.isEmpty && diff.modifiedItems.isEmpty { return nil }
+                    return SubfolderUpdateSummary(
+                        folderName: diff.folderName,
+                        folderPath: diff.folderPath,
+                        isFirstVisit: diff.isFirstVisit,
+                        baselineDate: diff.baselineDate,
+                        addedItems: diff.addedItems,
+                        modifiedItems: diff.modifiedItems,
+                        removedEntries: []
+                    )
+                }
+            }
+            runningDirs += adjustedResult.scannedDirectoryCount
             onProgress?(SubscriptionScanProgress(
                 currentSubscriptionIndex: idx + 1,
                 totalSubscriptions: subscriptions.count,
                 currentSubscriptionPath: sub.path,
                 currentSubscriptionName: sub.folderName,
                 currentDirectoryPath: sub.path,
-                scannedDirectoriesInCurrent: evaluated.result.scannedDirectoryCount,
+                scannedDirectoriesInCurrent: adjustedResult.scannedDirectoryCount,
                 totalScannedDirectories: runningDirs
             ))
-            onSubscriptionCompleted?(evaluated.result, evaluated.subChangeMap)
-            results.append(evaluated.result)
+            onSubscriptionCompleted?(adjustedResult, evaluated.subChangeMap)
+            results.append(adjustedResult)
         }
 
         return SubscriptionServerScanOutcome(
@@ -779,6 +809,17 @@ public enum SubscriptionScanner {
             clients.sorted(by: { $0.key < $1.key }).map(\.value)
         }
 
+        func snapshotAll() -> [any RemoteClient] {
+            Array(clients.values)
+        }
+
+        func clearAndNotify() async {
+            clients.removeAll()
+            if let onChanged {
+                await onChanged([])
+            }
+        }
+
         func drainAll() async -> [any RemoteClient] {
             let all = Array(clients.values)
             clients.removeAll()
@@ -797,6 +838,7 @@ public enum SubscriptionScanner {
         existingClient: (any RemoteClient)?,
         canUseMainClient: Bool,
         canUseMainClientNow: (@Sendable () async -> Bool)?,
+        waitUntilMainIdle: (@Sendable () async -> Bool)?,
         restorePathAfterSharedScan: String?,
         encodingOverride: RemoteEncodingOption,
         timeoutSeconds: Int,
@@ -815,7 +857,8 @@ public enum SubscriptionScanner {
         onProgress: (@Sendable (SubscriptionScanProgress) -> Void)?,
         onSubscriptionCompleted: (@Sendable (SubscribedFolderCheckResult, [String: Int]) -> Void)?,
         onWorkersChanged: (@Sendable ([any RemoteClient]) async -> Void)?,
-        isCancelled: (@Sendable () async -> Bool)?
+        isCancelled: (@Sendable () async -> Bool)?,
+        seedListings: [String: [RemoteItem]] = [:]
     ) async -> SubscriptionServerScanOutcome {
         let strictSequential = forceSingleConnection || preferSingleConnectionSequential || maxWorkers <= 1
         var initialWorkers: [any RemoteClient] = []
@@ -836,12 +879,30 @@ public enum SubscriptionScanner {
             seed = await existingClient.exportWorkerSeed()
             if forceSingleConnection {
                 // Known 1-slot host or multi-pane same-host: DO NOT probe extra connections.
-                if await isMainIdle() {
+                if let waitUntilMainIdle {
+                    if await waitUntilMainIdle() {
+                        initialWorkers = [existingClient]
+                        ownsWorkers = false
+                        usedDedicatedWorkers = false
+                        usesSharedSingleChannel = true
+                        hitSingleSlotLimit = true
+                        if let onWorkersChanged { await onWorkersChanged([]) }
+                    } else {
+                        return SubscriptionServerScanOutcome(
+                            results: [],
+                            changeCountByFolder: [:],
+                            usedDedicatedWorkers: false,
+                            usesSharedSingleChannel: false,
+                            hitSingleSlotLimit: true
+                        )
+                    }
+                } else if await isMainIdle() {
                     initialWorkers = [existingClient]
                     ownsWorkers = false
                     usedDedicatedWorkers = false
                     usesSharedSingleChannel = true
                     hitSingleSlotLimit = true
+                    if let onWorkersChanged { await onWorkersChanged([]) }
                 } else {
                     return SubscriptionServerScanOutcome(
                         results: [],
@@ -852,11 +913,19 @@ public enum SubscriptionScanner {
                     )
                 }
             } else if strictSequential {
-                // FTP/FTPS sequential mode: probe at most 1 dedicated worker quickly (2-3s),
-                // and immediately fall back to `existingClient` if the server limits sessions.
-                let probeTimeout = min(max(2, timeoutSeconds), 3)
+                // FTP/FTPS sequential mode: probe at most 1 dedicated worker respecting slow WAN banners,
+                // and only mark `hitSingleSlotLimit` when the server actually returns a session-limit error.
+                let probeTimeout = timeoutSeconds <= 5 ? max(2, timeoutSeconds) : max(10, timeoutSeconds)
                 let candidate = RemoteClientFactory.makeClient(profile: workerProfile, timeoutSeconds: probeTimeout)
-                let connectedDedicated = (try? await candidate.connectAsWorker(secret: secret, seed: seed) { _, _ in }) != nil
+                let connectedDedicated: Bool
+                var probeHitLimit = false
+                do {
+                    _ = try await candidate.connectAsWorker(secret: secret, seed: seed) { _, _ in }
+                    connectedDedicated = true
+                } catch {
+                    connectedDedicated = false
+                    probeHitLimit = RemoteConnectionErrorClassifier.isSessionLimitError(error)
+                }
                 if await shouldAbort(isCancelled) {
                     await candidate.disconnect()
                     if let onWorkersChanged { await onWorkersChanged([]) }
@@ -879,8 +948,15 @@ public enum SubscriptionScanner {
                     }
                 } else {
                     await candidate.disconnect()
-                    hitSingleSlotLimit = true
-                    if await isMainIdle() {
+                    hitSingleSlotLimit = probeHitLimit
+                    if let onWorkersChanged { await onWorkersChanged([]) }
+                    let mainReady: Bool
+                    if let waitUntilMainIdle {
+                        mainReady = await waitUntilMainIdle()
+                    } else {
+                        mainReady = await isMainIdle()
+                    }
+                    if mainReady {
                         initialWorkers = [existingClient]
                         ownsWorkers = false
                         usedDedicatedWorkers = false
@@ -891,7 +967,7 @@ public enum SubscriptionScanner {
                             changeCountByFolder: [:],
                             usedDedicatedWorkers: false,
                             usesSharedSingleChannel: false,
-                            hitSingleSlotLimit: true
+                            hitSingleSlotLimit: probeHitLimit
                         )
                     }
                 }
@@ -925,26 +1001,36 @@ public enum SubscriptionScanner {
                     usedDedicatedWorkers = true
                     usesSharedSingleChannel = false
                     hitSingleSlotLimit = probe.serverLimited
-                } else if await isMainIdle() {
-                    initialWorkers = [existingClient]
-                    ownsWorkers = false
-                    usedDedicatedWorkers = false
-                    usesSharedSingleChannel = true
-                    hitSingleSlotLimit = probe.serverLimited
                 } else {
-                    return SubscriptionServerScanOutcome(
-                        results: [],
-                        changeCountByFolder: [:],
-                        usedDedicatedWorkers: false,
-                        usesSharedSingleChannel: false,
-                        hitSingleSlotLimit: true
-                    )
+                    let fallbackReady: Bool
+                    if let waitUntilMainIdle {
+                        if let onWorkersChanged { await onWorkersChanged([]) }
+                        fallbackReady = await waitUntilMainIdle()
+                    } else {
+                        fallbackReady = await isMainIdle()
+                        if fallbackReady, let onWorkersChanged { await onWorkersChanged([]) }
+                    }
+                    if fallbackReady {
+                        initialWorkers = [existingClient]
+                        ownsWorkers = false
+                        usedDedicatedWorkers = false
+                        usesSharedSingleChannel = true
+                        hitSingleSlotLimit = probe.serverLimited
+                    } else {
+                        return SubscriptionServerScanOutcome(
+                            results: [],
+                            changeCountByFolder: [:],
+                            usedDedicatedWorkers: false,
+                            usesSharedSingleChannel: false,
+                            hitSingleSlotLimit: true
+                        )
+                    }
                 }
             }
         } else {
             // Offline / launch check: connect 1 primary client first.
             // In strict sequential mode (FTP/FTPS or forced 1-slot), reuse that 1 connection for ALL subscriptions.
-            let primaryTimeout = min(max(3, timeoutSeconds), 12)
+            let primaryTimeout = max(3, timeoutSeconds)
             let primary = RemoteClientFactory.makeClient(profile: workerProfile, timeoutSeconds: primaryTimeout)
             do {
                 _ = try await primary.connect(secret: secret) { _, _ in }
@@ -988,6 +1074,17 @@ public enum SubscriptionScanner {
                     hitSingleSlotLimit: false
                 )
             }
+            if await shouldAbort(isCancelled) {
+                await primary.disconnect()
+                if let onWorkersChanged { await onWorkersChanged([]) }
+                return SubscriptionServerScanOutcome(
+                    results: [],
+                    changeCountByFolder: [:],
+                    usedDedicatedWorkers: false,
+                    usesSharedSingleChannel: false,
+                    hitSingleSlotLimit: false
+                )
+            }
             initialWorkers = [primary]
             ownsWorkers = true
             usedDedicatedWorkers = true
@@ -999,17 +1096,32 @@ public enum SubscriptionScanner {
         }
 
         let coordinator = SubCrawlCoordinator()
+        if !seedListings.isEmpty {
+            for (rawPath, items) in seedListings {
+                let norm = ListingParser.normalizeRemotePath(rawPath)
+                await coordinator.seedCachedListing(path: norm, items: items)
+            }
+        }
         let tracker = LiveWorkerTracker(initial: ownsWorkers ? initialWorkers : [], onChanged: onWorkersChanged)
         var didCalibrateOfflinePool = (existingClient != nil)
-        let reconnectTimeout = min(max(2, timeoutSeconds), 8)
+        let reconnectTimeout = timeoutSeconds <= 5 ? max(2, timeoutSeconds) : max(10, timeoutSeconds)
         let offlineTotalCap = strictSequential ? 1 : min(3, maxWorkers)
 
         func cleanupWorkers() async {
             if ownsWorkers {
-                let toClose = await tracker.drainAll()
-                for w in toClose {
+                let tracked = await tracker.snapshotAll()
+                var all = tracked
+                for w in initialWorkers {
+                    if !all.contains(where: { ($0 as AnyObject) === (w as AnyObject) }) {
+                        all.append(w)
+                    }
+                }
+                // Disconnect every socket BEFORE notifying tracker observers so callers never see
+                // an empty worker list while TCP sessions are still open on a slot-limited server.
+                for w in all {
                     await w.disconnect()
                 }
+                await tracker.clearAndNotify()
             }
         }
 
@@ -1038,16 +1150,25 @@ public enum SubscriptionScanner {
         var cumulativeDirsCompleted = 0
         var wasAborted = false
 
+        var countedDirPaths = Set<String>()
         for (subIdx, sub) in subscriptions.enumerated() {
             if await shouldAbort(isCancelled) {
                 wasAborted = true
                 break
             }
-            if usesSharedSingleChannel && canUseMainClientNow != nil {
-                let idle = await isMainIdle()
-                if !idle {
-                    wasAborted = true
-                    break
+            if usesSharedSingleChannel {
+                if let waitUntilMainIdle {
+                    let idle = await waitUntilMainIdle()
+                    if !idle {
+                        wasAborted = true
+                        break
+                    }
+                } else if canUseMainClientNow != nil {
+                    let idle = await isMainIdle()
+                    if !idle {
+                        wasAborted = true
+                        break
+                    }
                 }
             }
 
@@ -1118,11 +1239,23 @@ public enum SubscriptionScanner {
                 }
             }
 
+            if ownsWorkers && initialWorkers.isEmpty {
+                let aborted = await shouldAbort(isCancelled)
+                if !aborted {
+                    if let fresh = await connectFreshSingleClient(currentSeed: seed) {
+                        await tracker.set(slot: 0, client: fresh)
+                        initialWorkers = [fresh]
+                    } else {
+                        await coordinator.recordError(path: normRoot, reason: connectionLimitMessage)
+                    }
+                }
+            }
             let activeSlots = initialWorkers
             let capturedSeed = seed
             let totalSubs = subscriptions.count
             let subName = sub.folderName
             let sharedYieldCheck = usesSharedSingleChannel ? canUseMainClientNow : nil
+            let sharedWaitIdle = usesSharedSingleChannel ? waitUntilMainIdle : nil
 
             await withTaskGroup(of: Void.self) { group in
                 for (slotIndex, startWorker) in activeSlots.enumerated() {
@@ -1134,7 +1267,13 @@ public enum SubscriptionScanner {
                                 await coordinator.abort()
                                 break
                             }
-                            if let sharedYieldCheck {
+                            if let sharedWaitIdle {
+                                let idle = await sharedWaitIdle()
+                                if !idle {
+                                    await coordinator.abort()
+                                    break
+                                }
+                            } else if let sharedYieldCheck {
                                 let idle = await sharedYieldCheck()
                                 if !idle {
                                     await coordinator.abort()
@@ -1195,6 +1334,11 @@ public enum SubscriptionScanner {
                                 if await shouldAbort(isCancelled) {
                                     await coordinator.abort()
                                     break
+                                }
+                                if error is CancellationError && usesSharedSingleChannel && sharedWaitIdle != nil {
+                                    // Soft-yielded for foreground operation: requeue without penalty and pause cleanly at loop top.
+                                    await coordinator.requeue(work)
+                                    continue
                                 }
                                 let isConnErr = isConnectionFailure(error)
                                 let errReason = classifyRootFailureMessage(
@@ -1263,6 +1407,10 @@ public enum SubscriptionScanner {
                                 } else {
                                     await coordinator.finishFailure(work, reason: errReason)
                                 }
+                                if ownsWorkers && isConnErr {
+                                    // Worker was disconnected and could not reconnect; exit loop so dead client is not reused.
+                                    break
+                                }
                             }
                         }
                     }
@@ -1273,11 +1421,19 @@ public enum SubscriptionScanner {
                 wasAborted = true
                 break
             }
-            if usesSharedSingleChannel && canUseMainClientNow != nil {
-                let stillIdle = await isMainIdle()
-                if !stillIdle {
-                    wasAborted = true
-                    break
+            if usesSharedSingleChannel {
+                if let sharedWaitIdle {
+                    let stillIdle = await sharedWaitIdle()
+                    if !stillIdle {
+                        wasAborted = true
+                        break
+                    }
+                } else if canUseMainClientNow != nil {
+                    let stillIdle = await isMainIdle()
+                    if !stillIdle {
+                        wasAborted = true
+                        break
+                    }
                 }
             }
 
@@ -1327,7 +1483,13 @@ public enum SubscriptionScanner {
                             wasAborted = true
                             break
                         }
-                        if let sharedYieldCheck {
+                        if let sharedWaitIdle {
+                            let idle = await sharedWaitIdle()
+                            if !idle {
+                                wasAborted = true
+                                break
+                            }
+                        } else if let sharedYieldCheck {
                             let idle = await sharedYieldCheck()
                             if !idle {
                                 wasAborted = true
@@ -1374,10 +1536,11 @@ public enum SubscriptionScanner {
                                 scannedDirectoriesInCurrent: curScanned + 1,
                                 totalScannedDirectories: baseCumulative + curScanned + 1
                             ))
-                            if item.depth < maxDepth {
+                            if item.depth < maxDepth && recoveryVisited.count < maxDirsPerSubscription {
                                 for child in res.items where isValidChildDirectory(child) {
                                     let childNorm = ListingParser.normalizeRemotePath(child.path)
                                     if await coordinator.cachedListing(for: childNorm) == nil && !recoveryVisited.contains(childNorm) {
+                                        if recoveryVisited.count + recoveryQueue.count >= maxDirsPerSubscription { break }
                                         recoveryQueue.append(WorkItem(path: childNorm, depth: item.depth + 1, attempts: 0))
                                     }
                                 }
@@ -1386,6 +1549,10 @@ public enum SubscriptionScanner {
                             if await shouldAbort(isCancelled) {
                                 wasAborted = true
                                 break
+                            }
+                            if error is CancellationError && usesSharedSingleChannel && sharedWaitIdle != nil {
+                                recoveryQueue.insert(item, at: 0)
+                                continue
                             }
                             let reason = classifyRootFailureMessage(
                                 error: error,
@@ -1404,6 +1571,7 @@ public enum SubscriptionScanner {
                                     initialWorkers = [fresh]
                                     recoveryQueue.insert(item, at: 0)
                                 } else {
+                                    initialWorkers = []
                                     break
                                 }
                             }
@@ -1433,17 +1601,12 @@ public enum SubscriptionScanner {
                 folderMissingMessage: folderMissingMessage,
                 snapshotStore: snapshotStore,
                 subscriptionStore: subscriptionStore,
+                countedDirPaths: &countedDirPaths,
                 changeCountByFolder: &changeCountByFolder
             )
             cumulativeDirsCompleted += evaluated.result.scannedDirectoryCount
             onSubscriptionCompleted?(evaluated.result, evaluated.subChangeMap)
             results.append(evaluated.result)
-        }
-
-        if !wasAborted && usesSharedSingleChannel, let restorePath = restorePathAfterSharedScan, let mainClient = existingClient {
-            if !(await shouldAbort(isCancelled)) {
-                _ = try? await mainClient.listDirectory(path: restorePath, encodingOverride: encodingOverride) { _, _ in }
-            }
         }
 
         await cleanupWorkers()

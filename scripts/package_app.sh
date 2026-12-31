@@ -5,7 +5,15 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
 echo "==> Building YuanFTP (arm64 release)..."
-export SDKROOT="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
+if [ -z "${SDKROOT:-}" ]; then
+    if [ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ]; then
+        export SDKROOT="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
+    else
+        export SDKROOT="$(xcrun --show-sdk-path)"
+    fi
+fi
+SDK_VERSION="$(xcrun --sdk "$SDKROOT" --show-sdk-version)"
+echo "==> Using SDKROOT=$SDKROOT (SDK $SDK_VERSION)"
 swift build -c release --arch arm64
 
 BIN_SRC="$(swift build -c release --arch arm64 --show-bin-path)/YuanFTP"
@@ -84,19 +92,19 @@ for dylib in "$FRAMEWORKS/libcrypto.3.dylib" "$FRAMEWORKS/libssl.3.dylib" "$FRAM
     chmod 755 "$dylib"
 done
 
-echo "==> Setting main executable SDK version to 26.5 (preserving minos 14.0)..."
-vtool -set-build-version macos 14.0 26.5 -replace -output "${MACOS}/YuanFTP.tmp" "$MACOS/YuanFTP"
+echo "==> Setting main executable SDK version to $SDK_VERSION (preserving minos 14.0)..."
+vtool -set-build-version macos 14.0 "$SDK_VERSION" -replace -output "${MACOS}/YuanFTP.tmp" "$MACOS/YuanFTP"
 mv "${MACOS}/YuanFTP.tmp" "$MACOS/YuanFTP"
 chmod 755 "$MACOS/YuanFTP"
 
-echo "==> Removing machine-local Developer rpaths..."
+echo "==> Removing machine-local Developer/Xcode/Homebrew rpaths..."
 while IFS= read -r rpath; do
     case "$rpath" in
-        /Library/Developer/*)
+        /Library/Developer/*|/Applications/Xcode*|/opt/homebrew/*)
             install_name_tool -delete_rpath "$rpath" "$MACOS/YuanFTP"
             ;;
     esac
-done < <(otool -l "$MACOS/YuanFTP" | awk '/cmd LC_RPATH/{f=1; next} f && /path /{print $2; f=0}')
+done < <(otool -l "$MACOS/YuanFTP" | awk '/cmd LC_RPATH/{f=1; next} f && /^[[:space:]]*path /{sub(/^[[:space:]]*path /, ""); sub(/ \(offset [0-9]+\)$/, ""); print; f=0}')
 
 cp "$ROOT_DIR/LICENSE" "$RESOURCES/LICENSE"
 cp "$ROOT_DIR/PRIVACY.md" "$RESOURCES/PRIVACY.md"
@@ -121,9 +129,9 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.2.9</string>
+    <string>1.2.10</string>
     <key>CFBundleVersion</key>
-    <string>129</string>
+    <string>130</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleDevelopmentRegion</key>
@@ -166,8 +174,8 @@ for bin in "$MACOS/YuanFTP" "$FRAMEWORKS/libssh2.1.dylib" "$FRAMEWORKS/libssl.3.
     fi
 done
 MAIN_BUILD_INFO="$(vtool -show-build "$MACOS/YuanFTP")"
-if ! grep -q "minos 14.0" <<< "$MAIN_BUILD_INFO" || ! grep -q "sdk 26.5" <<< "$MAIN_BUILD_INFO"; then
-    echo "ERROR: Expected minos 14.0 and sdk 26.5 on $MACOS/YuanFTP" >&2
+if ! grep -q "minos 14.0" <<< "$MAIN_BUILD_INFO" || ! grep -q "sdk $SDK_VERSION" <<< "$MAIN_BUILD_INFO"; then
+    echo "ERROR: Expected minos 14.0 and sdk $SDK_VERSION on $MACOS/YuanFTP" >&2
     echo "$MAIN_BUILD_INFO" >&2
     exit 1
 fi
